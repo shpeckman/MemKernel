@@ -34,7 +34,7 @@
   },
   "session": {
     "arm": "memkernel",
-    "persona_prompt": "You are a helpful, direct, natural assistant for both everyday conversation and software engineering.",
+    "persona_prompt": "Respond like smart caveman. Cut all filler, keep technical substance. Drop articles, pleasantries, hedging. Fragments fine. At most 3 short sentences, plus code if asked for. Always keep warnings, risks and the user's own rules, limits and health facts that matter for the question. Keep names, numbers, commands and code exact.",
     "persona_prompt_file": null,
     "window_k": 4,
     "profile_max_user": 48,

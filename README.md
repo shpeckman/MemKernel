@@ -378,7 +378,7 @@ Keep these file names and place both files in any of the automatic search paths 
 Q8_0 is the default. The BF16 versions (`qwen3-embedding-0.6b-bf16.gguf`, `qwen3-reranker-0.6b-bf16.gguf`) are twice as large and have to be converted from the original models with llama.cpp's `convert_hf_to_gguf.py`; the benchmark preset uses them, because the published results were measured with them. If only one version is installed, MemKernel uses it and shows a warning. Existing stores work with either.
 
 Copy `.env.example` to `.env` (git-ignored) and pick any preset in [`configs/`](configs/):
-- `configs/default_128kb.json` — Recommended 128 KB with DeepSeek / OpenAI-compatible API
+- `configs/default_128kb.json` — Recommended 128 KB with DeepSeek / OpenAI-compatible API; replies are kept very short to save tokens (change `session.persona_prompt` for fuller answers)
 - `configs/benchmark_opencode_go.json` — 128 KB benchmark preset for OpenCode Go (`enforce_go_billing=true`)
 - `configs/voice_k32.json` / `configs/voice_k16.json` / `configs/voice_k8.json` — Real-time voice tiers (`Q8_0` GGUF, `rerank_chunk_size=8`)
 - `configs/strict_32kb.json` / `configs/large_1024kb.json` / `configs/local_llamacpp.json`
