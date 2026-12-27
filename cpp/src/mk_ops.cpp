@@ -52,6 +52,12 @@ COMPACTNESS & CONTEXT RULE: Pack all key technical fields from ONE output into 1
 2. User event label: Preserve the user's own language/event label from `User request context` (e.g. `"压测日志"`, `"load-test log"`, `"CI failure"`, `"depscan"`) in `fact` so later queries in the user's language match directly.
 3. Verbatim literals: Preserve EVERY key identifier, host, db name, bucket, config file path, parameter/timeout value, CVE, file:line, port, and error code verbatim. If no objective technical fact exists, return `{"ops": []}`.)MK";
 
+const char * const kConflictSys = R"MK(You compare NEW memory facts with OLD stored facts and report ONLY the OLD facts that a NEW fact makes outdated.
+Output a JSON object {"verdicts": [{"new": 0, "old": 12, "relation": "replaces", "remaining": ""}]} using the numbers shown in `[new=N]` and `[old=ID]`.
+- `replaces`: NEW gives a different current value for the same attribute of the same subject, and nothing else in OLD is still worth keeping. `remaining` is "".
+- `partly`: NEW makes one part of OLD outdated, but OLD also states other details that still hold and that NEW does not repeat. `remaining` is OLD rewritten without the outdated part, copying every still-valid detail verbatim and adding nothing.
+Leave a pair out when both facts can be true at the same time: separate events, purchases, trips or incidents; different people, services or environments; a different attribute; one more item in a list (another language, hobby or pet). Leave it out when you are unsure. Return {"verdicts": []} if nothing is outdated.)MK";
+
 const char * const kSleepSys = R"MK(You audit a cluster of active long-term memories sharing the same entity inside a compact fixed-byte memory kernel.
 Given `[id=N] (day=D, src=..., owner=..., tier=...) text`, output JSON `{"ops": [...]}` ONLY to resolve contradictions or remove strict duplicates:
 - `SUPERSEDE`: When a newer memory (LARGER `day=D`) directly contradicts or updates an older memory (SMALLER `day=D`) on the EXACT SAME attribute (e.g., moved city, changed job, migrated host/port, fixed/resolved ticket, upgraded version), emit `SUPERSEDE` listing BOTH old and new `target_ids` and keeping ONLY the NEWER (higher-day) memory's state and values—NEVER keep the older (smaller-day) state and NEVER repeat the outdated old value in parentheses.
@@ -105,6 +111,31 @@ const json & tool_schema() {
                     {"properties", {
                         {"entities", {{"type", "array"}, {"items", {{"type", "string"}}}, {"minItems", 1}, {"maxItems", 4}}},
                         {"fact", {{"type", "string"}}},
+                    }},
+                }},
+            }},
+        }},
+    };
+    return s;
+}
+
+const json & conflict_schema() {
+    static const json s = {
+        {"type", "object"},
+        {"additionalProperties", false},
+        {"required", {"verdicts"}},
+        {"properties", {
+            {"verdicts", {
+                {"type", "array"},
+                {"items", {
+                    {"type", "object"},
+                    {"additionalProperties", false},
+                    {"required", {"new", "old", "relation", "remaining"}},
+                    {"properties", {
+                        {"new", {{"type", "integer"}}},
+                        {"old", {{"type", "integer"}}},
+                        {"relation", {{"type", "string"}, {"enum", {"replaces", "partly"}}}},
+                        {"remaining", {{"type", "string"}}},
                     }},
                 }},
             }},
@@ -334,6 +365,31 @@ std::vector<std::string> distinctive_words(const std::string & text) {
         i = j;
     }
     return out;
+}
+
+// Finds the turn a fact came from by shared words, for models that leave out turn_indices. Words found in several turns
+// count less. Returns the last turn when nothing matches.
+size_t infer_turn(const std::string & fact, const std::vector<Turn> & turns) {
+    const std::vector<std::string> fact_list = split_lex_words(norm_key(fact));
+    const std::unordered_set<std::string> fact_words(fact_list.begin(), fact_list.end());
+    std::vector<std::unordered_set<std::string>> shared(turns.size());
+    std::unordered_map<std::string, int32_t> n_turns;
+    for (size_t i = 0; i < turns.size(); ++i) {
+        for (auto & w : split_lex_words(norm_key(turns[i].user + " " + turns[i].assistant))) {
+            if (fact_words.count(w) && shared[i].insert(w).second) n_turns[w] += 1;
+        }
+    }
+    size_t best = turns.size() - 1;
+    double best_score = 0.0;
+    for (size_t i = 0; i < turns.size(); ++i) {
+        double score = 0.0;
+        for (const auto & w : shared[i]) score += 1.0 / n_turns[w];
+        if (score > best_score) {
+            best_score = score;
+            best = i;
+        }
+    }
+    return best;
 }
 
 // ---------------------------------------------------------------- Chinese spoken-numeral provenance helpers (zero regex)
@@ -798,6 +854,8 @@ MicroBatchResult MicroBatchUpdater::process(
 
     // 3. Apply ops with provenance guard, U>T>A source lock, and same-batch slot-reuse protection
     std::unordered_set<uint16_t> consumed_ids;
+    std::unordered_map<size_t, size_t> raw_turns;  // turn already stored as raw text -> its entry in new_facts
+    std::vector<NewFact> new_facts;
     for (const auto & op_d : (*obj)["ops"]) {
         if (!op_d.is_object()) continue;
         std::string op = upper_ascii(op_d.contains("op") ? json_to_string_loose(op_d["op"]) : "NOOP");
@@ -820,7 +878,8 @@ MicroBatchResult MicroBatchUpdater::process(
         if (ents.empty()) ents.push_back(owner_name_lower(owner));
 
         std::vector<uint16_t> target_ids;
-        if (op_d.contains("target_ids") && op_d["target_ids"].is_array()) {
+        const bool replaces = (op == "SUPERSEDE" || op == "MERGE");
+        if (replaces && op_d.contains("target_ids") && op_d["target_ids"].is_array()) {
             for (const auto & v : op_d["target_ids"]) {
                 int64_t id_val = -1;
                 if (v.is_number_integer()) {
@@ -831,10 +890,17 @@ MicroBatchResult MicroBatchUpdater::process(
                         id_val = std::stoll(s);
                     }
                 }
-                if (id_val >= 0 && id_val < 65535 && !consumed_ids.count(static_cast<uint16_t>(id_val))) {
-                    target_ids.push_back(static_cast<uint16_t>(id_val));
+                if (id_val < 0 || id_val >= store.layout().M) continue;
+                const uint16_t tid = static_cast<uint16_t>(id_val);
+                if (!consumed_ids.count(tid) && !store.is_history_item(tid) && !store.read_item_text(tid).empty()) {
+                    target_ids.push_back(tid);
                 }
             }
+        }
+        if (replaces && target_ids.empty()) {
+            res.targets_unresolved += 1;
+            store.count_event("targets_unresolved");
+            op = "ADD";
         }
 
         std::vector<size_t> t_indices;
@@ -848,7 +914,7 @@ MicroBatchResult MicroBatchUpdater::process(
                 }
             }
         }
-        if (t_indices.empty()) t_indices.push_back(turns.size() - 1);
+        if (t_indices.empty()) t_indices.push_back(infer_turn(fact, turns));
 
         if (op == "MERGE" && target_ids.size() == 1) {
             uint16_t tid0 = target_ids[0];
@@ -873,13 +939,21 @@ MicroBatchResult MicroBatchUpdater::process(
                 res.fabricated_rejected += 1;
                 if (cfg_.provenance_fallback_episodic && src == ItemSrc::U) {
                     std::string raw_u = clean_text(turns[t_indices[0]].user);
-                    if (!raw_u.empty()) {
+                    const auto stored = raw_turns.find(t_indices[0]);
+                    if (stored != raw_turns.end()) {
+                        auto & named = new_facts[stored->second].named;
+                        named.insert(named.end(), target_ids.begin(), target_ids.end());
+                    } else if (!raw_u.empty()) {
+                        store.advance_day(turns[t_indices[0]].day);
+                        // A replacement keeps its tier, so the current value stays in the profile.
                         uint16_t iid = store.write_item(
-                            utf8_slice_codepoints(raw_u, 300),
-                            ItemKind::EPISODIC, ItemSrc::U, owner, ItemTier::EVENT, ents
+                            utf8_slice_codepoints(raw_u, 300), ItemKind::EPISODIC, ItemSrc::U, owner,
+                            target_ids.empty() ? ItemTier::EVENT : tier, ents
                         );
                         if (iid != kNone16) {
                             for (size_t ti : t_indices) res.per_turn_ids[ti].push_back(iid);
+                            raw_turns[t_indices[0]] = new_facts.size();
+                            new_facts.push_back({iid, t_indices[0], src, store.read_item_text(iid), target_ids});
                         }
                     }
                 }
@@ -902,6 +976,7 @@ MicroBatchResult MicroBatchUpdater::process(
                 consumed_ids.insert(iid);
                 res.n_ops += 1;
                 for (size_t ti : t_indices) res.per_turn_ids[ti].push_back(iid);
+                new_facts.push_back({iid, t_indices.back(), src, store.read_item_text(iid), {}});
             }
         } catch (const SourceLockError &) {
             res.lock_blocked += 1;
@@ -1061,6 +1136,7 @@ MicroBatchResult MicroBatchUpdater::process(
                             res.n_ops += 1;
                             res.audit_ops_added += 1;
                             res.per_turn_ids[ti].push_back(iid);
+                            new_facts.push_back({iid, ti, src, store.read_item_text(iid), {}});
                         }
                     }
                 }
@@ -1069,7 +1145,118 @@ MicroBatchResult MicroBatchUpdater::process(
             }
         }
     }
+
+    // 5. Conflict check: the extractor may ADD a new value without replacing the old one
+    if (cfg_.conflict_check_enabled && llm_ && !new_facts.empty()) {
+        try {
+            resolve_conflicts(store, new_facts, session_id, res);
+        } catch (...) {
+            store.count_event("conflict_check_errors");  // non-fatal: the new facts are already stored
+        }
+    }
     return res;
+}
+
+void MicroBatchUpdater::resolve_conflicts(
+    Store & store,
+    const std::vector<NewFact> & facts,
+    const std::string & session_id,
+    MicroBatchResult & res
+) {
+    std::unordered_map<uint16_t, size_t> batch_turn;
+    for (const auto & f : facts) batch_turn[f.iid] = f.turn;
+
+    ReadOptions ro;
+    ro.record_hits = false;
+    ro.use_reranker = false;
+    ro.include_history = false;
+    ro.token_budget = 600;
+
+    const size_t max_cand = static_cast<size_t>(std::max(0, cfg_.conflict_max_candidates));
+    std::unordered_map<uint16_t, std::string> old_texts;
+    std::vector<std::unordered_set<uint16_t>> pairs(facts.size());
+    std::string msg;
+    for (size_t n = 0; n < facts.size(); ++n) {
+        const NewFact & f = facts[n];
+        if (store.read_item_text(f.iid) != f.text) continue;  // replaced later in the same batch
+
+        std::unordered_set<std::string> ents;
+        for (const auto & e : store.item_entities(f.iid)) {
+            const std::string k = norm_key(e);
+            if (k != "user" && k != "assistant" && k != "other" && k != "tool") ents.insert(k);
+        }
+        std::string lines;
+        auto add_old = [&](uint16_t iid, int32_t day, ItemSrc src, const std::string & text) {
+            if (iid == f.iid || !can_override(f.src, src) || !pairs[n].insert(iid).second) return;
+            old_texts[iid] = text;
+            lines += "  [old=" + std::to_string(iid) + "] (day=" + std::to_string(day) + ", src=" + src_name(src) + ") " + text + "\n";
+        };
+        const auto hits = store.read(f.text, ro).hits;
+        if (!f.named.empty()) {
+            for (const auto & info : store.active_items(false)) {
+                if (std::find(f.named.begin(), f.named.end(), info.item_id) != f.named.end()) {
+                    add_old(info.item_id, info.day, info.src, info.text);
+                }
+            }
+        }
+        for (const auto & h : hits) {
+            if (pairs[n].size() >= max_cand) break;
+            if (h.kind == ItemKind::STYLE_FOCUS || (h.kind == ItemKind::EPISODIC && h.src == ItemSrc::T)) continue;
+            const auto sib = batch_turn.find(h.item_id);
+            if (sib != batch_turn.end() && sib->second >= f.turn) continue;  // not older than this fact
+            const bool related = h.dense_score >= cfg_.conflict_min_sim ||
+                std::any_of(h.entities.begin(), h.entities.end(), [&](const std::string & e) { return ents.count(norm_key(e)) != 0; });
+            if (related) add_old(h.item_id, h.day, h.src, h.text);
+        }
+        if (!lines.empty()) msg += "[new=" + std::to_string(n) + "] (src=" + src_name(f.src) + ") " + f.text + "\n" + lines;
+    }
+    if (msg.empty()) return;
+
+    json msgs = json::array({
+        {{"role", "system"}, {"content", kConflictSys}},
+        {{"role", "user"}, {"content", msg}},
+    });
+    ChatRequestOptions co;
+    co.model = cfg_.model;
+    co.max_tokens = std::min<int32_t>(cfg_.extract_max_tokens, 1024);
+    co.temperature = 0.0;
+    co.session_id = session_id;
+    co.tag = "micro_batch_conflict";
+    auto [obj, _resp] = llm_->chat_json(msgs, "memkernel_conflicts", conflict_schema(), co);
+    if (!obj.has_value() || !obj->contains("verdicts") || !(*obj)["verdicts"].is_array()) {
+        store.count_event("conflict_check_errors");
+        return;
+    }
+
+    for (const auto & v : (*obj)["verdicts"]) {
+        if (!v.is_object() || !v.contains("new") || !v.contains("old") || !v["new"].is_number_integer() || !v["old"].is_number_integer()) continue;
+        const int64_t n = v["new"].get<int64_t>();
+        const int64_t old_id = v["old"].get<int64_t>();
+        if (n < 0 || static_cast<size_t>(n) >= facts.size() || old_id < 0 || old_id >= store.layout().M) continue;
+        const NewFact & f = facts[static_cast<size_t>(n)];
+        const uint16_t oid = static_cast<uint16_t>(old_id);
+        if (!pairs[static_cast<size_t>(n)].count(oid) || store.read_item_text(f.iid) != f.text) continue;
+
+        const std::string & old_text = old_texts[oid];
+        const std::string relation = v.contains("relation") ? json_to_string_loose(v["relation"]) : "";
+        try {
+            if (relation == "replaces") {
+                if (!store.retire_item(oid, old_text, f.src)) continue;
+            } else if (relation == "partly") {
+                const std::string rest = clean_text(v.contains("remaining") ? json_to_string_loose(v["remaining"]) : "");
+                // The rest must be a real reduction of the old fact and may not bring in anything new.
+                if (rest.empty() || norm_key(rest) == norm_key(old_text) || rest.size() > old_text.size() ||
+                    !check_hard_literal_provenance(rest, {old_text}).first) continue;
+                if (store.revise_item(oid, old_text, rest, f.src) == kNone16) continue;
+            } else {
+                continue;
+            }
+            res.conflicts_resolved += 1;
+            store.count_event("conflicts_resolved");
+        } catch (const SourceLockError &) {
+            res.lock_blocked += 1;
+        }
+    }
 }
 
 // ================================================================ NightlyConsolidator
@@ -1088,9 +1275,11 @@ SleepResult NightlyConsolidator::sleep(
     SleepResult res;
     res.pressure_before = py_round(store.pressure(), 4);
 
+    std::unordered_set<uint16_t> unreviewed;  // clusters that stay flagged for the next sleep
     if (cfg_.sleep_enabled && llm_) {
         auto clusters = store.dirty_canonical_clusters();
         const size_t max_cl = static_cast<size_t>(std::max(0, cfg_.sleep_max_clusters));
+        for (size_t ci = max_cl; ci < clusters.size(); ++ci) unreviewed.insert(clusters[ci].first);
 
         for (size_t ci = 0; ci < clusters.size() && ci < max_cl; ++ci) {
             const uint16_t cid = clusters[ci].first;
@@ -1135,9 +1324,11 @@ SleepResult NightlyConsolidator::sleep(
 
             // LLM HTTP call runs with ZERO lock held on Store!
             auto [obj, _resp] = llm_->chat_json(msgs, "memkernel_sleep_ops", sleep_schema(), ro);
-            if (!obj.has_value() || !obj->contains("ops") || !(*obj)["ops"].is_array() || (*obj)["ops"].empty()) {
+            if (!obj.has_value() || !obj->contains("ops") || !(*obj)["ops"].is_array()) {
+                unreviewed.insert(cid);
                 continue;
             }
+            if ((*obj)["ops"].empty()) continue;
 
             const uint64_t staged_b = std::min<uint64_t>(store.layout().tx_bytes, static_cast<uint64_t>(total_src_bytes));
             std::unordered_set<uint16_t> alive_set(alive.begin(), alive.end());
@@ -1292,6 +1483,7 @@ SleepResult NightlyConsolidator::sleep(
             } catch (...) {
                 store.rollback_tx();
                 res.rollbacks += 1;
+                unreviewed.insert(cid);
             }
         }
     }
@@ -1330,7 +1522,7 @@ SleepResult NightlyConsolidator::sleep(
         }
     }
 
-    store.clear_dirty_flags();
+    store.clear_dirty_flags(unreviewed);
     store.gc_orphan_entities();
     res.evicted = store.evict_to_low_water(store.config().low_water_sleep);
     const double p_after = store.pressure();
