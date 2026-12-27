@@ -608,7 +608,7 @@ class MemKernelStore:
             return kept, trace
         return kept
 
-    def build_profile_sections(self, max_user_items: int = 12, max_ai_items: int = 6) -> dict[str, Any]:
+    def build_profile_sections(self, max_user_items: int = 48, max_ai_items: int = 6) -> dict[str, Any]:
         p = self._native.build_profile_sections(int(max_user_items), int(max_ai_items))
         return {
             "user_core": list(p.user_core),

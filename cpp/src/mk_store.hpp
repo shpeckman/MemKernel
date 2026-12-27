@@ -501,7 +501,7 @@ public:
     // Read path & profile
     ReadResult read(const std::string & query, const ReadOptions & opts = {}, const std::function<bool()> & abort_check = nullptr);
     void touch_hits(const std::vector<uint16_t> & item_ids);
-    ProfileSections build_profile_sections(int32_t max_user_items = 12, int32_t max_ai_items = 6) const;
+    ProfileSections build_profile_sections(int32_t max_user_items = 48, int32_t max_ai_items = 6) const;
 
     // Real-time coordination hooks (Stage 4)
     uint64_t mutation_seq() const { return mutation_seq_.load(std::memory_order_acquire); }

@@ -745,7 +745,7 @@ mk_session_config_t mk_session_config_default(void) {
     c.caller_system = "";
     c.session_id = "memkernel-session";
     c.window_k = 4;
-    c.profile_max_user = 12;
+    c.profile_max_user = 48;
     c.profile_max_ai = 6;
     c.max_recalled_items = 12;
     c.read_token_budget = 512;
