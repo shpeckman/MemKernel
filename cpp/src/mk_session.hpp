@@ -23,7 +23,7 @@ struct SessionConfig {
     std::string persona_prompt = kDefaultPersonaPrompt;
     std::string caller_system;
     int32_t window_k = 4;
-    int32_t profile_max_user = 12;
+    int32_t profile_max_user = 48;
     int32_t profile_max_ai = 6;
     int32_t max_recalled_items = 12;
     int32_t read_token_budget = 512;

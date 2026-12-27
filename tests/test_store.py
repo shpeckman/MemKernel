@@ -194,3 +194,12 @@ def test_u_gt_t_gt_a_eviction_and_fair_queued_read_lanes():
 
     hits_ut = st.read("rare items", include_src_a=False, max_items=12, token_budget=2000)
     assert all(h.src != ItemSrc.A for h in hits_ut)
+
+
+def test_profile_keeps_an_old_core_fact_behind_many_newer_ones():
+    st = _make_store(128, use_reranker=False)
+    st.write_item("User is allergic to peanuts.", src="U", owner="user", tier="core", entities=["allergy"])
+    for i in range(40):
+        st.write_item(f"User has a friend called Friend{i}.", src="U", owner="user", tier="core", entities=[f"Friend{i}"])
+    assert "User is allergic to peanuts." in st.build_profile_sections()["user_core"]
+    assert len(st.build_profile_sections(max_user_items=12)["user_core"]) == 12

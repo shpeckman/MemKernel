@@ -681,7 +681,7 @@ NB_MODULE(_native, m) {
         .def("build_profile_sections", [](const PyStore & s, int32_t max_user, int32_t max_ai) {
             nb::gil_scoped_release rel;
             return s.st().build_profile_sections(max_user, max_ai);
-        }, nb::arg("max_user_items") = 12, nb::arg("max_ai_items") = 6)
+        }, nb::arg("max_user_items") = 48, nb::arg("max_ai_items") = 6)
         .def("save", [](const PyStore & s, const std::string & path) { nb::gil_scoped_release rel; s.st().save(path); })
         .def("load", [](PyStore & s, const std::string & path) { nb::gil_scoped_release rel; s.st().load(path); });
 

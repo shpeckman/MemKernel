@@ -192,7 +192,8 @@ class SessionConfig:
     caller_system: str = ""
     # Prompt-size controlling parameters
     window_k: int = 4
-    profile_max_user: int = 12
+    # Facts beyond this limit are only found by direct questions, so keep it above the number of lasting user facts.
+    profile_max_user: int = 48
     profile_max_ai: int = 6
     max_recalled_items: int = 12
     read_token_budget: Optional[int] = 512

@@ -135,7 +135,7 @@ class WebUIApp:
                 self.config.session.max_recalled_items = mr
                 self.mk_sess.cfg.max_recalled_items = mr
             if profile_max_user is not None:
-                pu = max(0, min(32, int(profile_max_user)))
+                pu = max(0, min(128, int(profile_max_user)))
                 self.config.session.profile_max_user = pu
                 self.mk_sess.cfg.profile_max_user = pu
             if auto_sleep_enabled is not None:
