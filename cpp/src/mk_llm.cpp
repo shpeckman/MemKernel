@@ -1041,10 +1041,13 @@ std::pair<std::optional<json>, LLMResponse> LLMClient::chat_json(
             {"type", "json_schema"},
             {"json_schema", {{"name", schema_name}, {"strict", true}, {"schema", schema}}},
         };
-    } else if (mode == "json_object") {
-        req_opts.response_format = json{{"type", "json_object"}};
     } else {
-        req_opts.response_format = std::nullopt;
+        if (mode == "json_object") {
+            req_opts.response_format = json{{"type", "json_object"}};
+        } else {
+            req_opts.response_format = std::nullopt;
+        }
+        // Without a schema the prompt must ask for JSON itself; json_object APIs answer HTTP 400 if it never says "json".
         if (req_msgs.is_array() && !req_msgs.empty() && req_msgs.back().is_object()) {
             std::string prev = req_msgs.back().value("content", std::string(""));
             req_msgs.back()["content"] = prev + "\n\nRespond ONLY with a valid JSON object.";

@@ -162,3 +162,23 @@ def test_async_background_write_queue_does_not_block_reads():
 def test_cpp_capi_billing_guard_rejects_non_go_endpoint():
     with pytest.raises(BillingViolationError):
         OpenAICompatibleClient(base_url="https://api.openai.com/v1", enforce_go_billing=True)
+
+
+@pytest.mark.parametrize("mode, response_format", [("json_object", {"type": "json_object"}), ("prompt", None)])
+def test_chat_json_without_schema_asks_for_json_in_the_prompt(mode, response_format):
+    """APIs with json_object mode (DeepSeek, OpenAI) answer HTTP 400 unless the prompt contains the word "json"."""
+    srv, port, received = _start_local_openai_server()
+    try:
+        client = OpenAICompatibleClient(
+            base_url=f"http://127.0.0.1:{port}/v1", model="test-model", api_key="DUMMY",
+            json_schema_mode=mode, use_cache=False, audit_path=None,
+        )
+        client.chat_json([{"role": "system", "content": "Extract facts."}, {"role": "user", "content": "build ok"}], "s", {})
+        body = received[-1]
+        assert body.get("response_format") == response_format
+        assert body["messages"][0]["content"] == "Extract facts."
+        assert body["messages"][-1]["content"].startswith("build ok")
+        assert "json" in body["messages"][-1]["content"].lower()
+    finally:
+        srv.shutdown()
+        srv.server_close()
