@@ -96,6 +96,16 @@ def test_sleep_style_uses_256_max_tokens():
     assert style_calls[0]["max_tokens"] == 256
 
 
+def test_extraction_sends_its_reply_limit_and_reports_a_cut_off_reply():
+    """A cut-off reply is not valid JSON, so the whole batch is lost; that must never look like success."""
+    st = _store()
+    llm = MockLLMBackend(handler=lambda msgs, kw: '{"ops": [{"op": "ADD", "fact": "User is allerg')
+    res = MicroBatchUpdater(llm, OpsConfig()).process(st, [Turn(day=1, user="I am allergic to peanuts.")])
+    assert llm.calls[0]["max_tokens"] == OpsConfig().extract_max_tokens >= 2048
+    assert res["parse_ok"] is False
+    assert not list(st.active_items())
+
+
 def test_tool_channel_inherits_prior_user_context_and_locks_src_t():
     st = _store()
     captured = []

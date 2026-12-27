@@ -91,7 +91,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_lay.add_argument("--kb", type=int, nargs="+", default=[32, 64, 128, 256, 512, 1024])
     p_lay.set_defaults(func=_cmd_layout)
 
-    p_aud = sub.add_parser("audit", help="Run AST static elegance audit (re.* <= 15, 0 dynamic hints)")
+    p_aud = sub.add_parser("audit", help="Check the package's code limits: regex count, core file size, hint symbols (not a security review)")
     p_aud.set_defaults(func=_cmd_audit)
 
     p_chat = sub.add_parser("chat", help="Start interactive terminal chat session")

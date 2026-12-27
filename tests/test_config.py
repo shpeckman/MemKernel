@@ -1,11 +1,15 @@
 """Tests for unified MemKernelConfig (configurable capacities, presets, JSON roundtrip, env overrides)."""
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import pytest
 
+from memkernel import _native, config
 from memkernel.config import MemKernelConfig, StoreConfig
+
+CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 
 
 def test_capacity_scaling_and_min_bound():
@@ -60,9 +64,20 @@ def test_deepseek_settings_match_what_its_api_accepts():
         assert cfg.llm.reasoning_effort == "none"
 
 
-def test_extraction_reply_limit_leaves_room_for_a_full_batch():
-    """A cut-off extraction reply is not valid JSON, so every fact of its batch would be lost."""
-    from memkernel import _native
-    from memkernel.config import OpsConfig
+@pytest.mark.parametrize("name", ["StoreConfig", "OpsConfig", "SessionConfig", "LLMConfig"])
+def test_python_and_native_defaults_agree(name: str):
+    """Each default is written down in Python and in C++; a change must reach both."""
+    # tx_bytes 0 means "computed" in C++; only the Python client caches by default.
+    known_differences = {"StoreConfig": {"tx_bytes"}, "LLMConfig": {"use_cache"}}.get(name, set())
+    py, native = getattr(config, name)(), getattr(_native, name)()
+    shared = [f.name for f in dataclasses.fields(py) if hasattr(native, f.name) and f.name not in known_differences]
+    assert len(shared) >= 10
+    for key in shared:
+        assert (getattr(native, key) or None) == pytest.approx(getattr(py, key) or None), key
 
-    assert OpsConfig().extract_max_tokens == _native.OpsConfig().extract_max_tokens == 2048
+
+def test_default_config_replies_tersely_but_keeps_warnings():
+    session = MemKernelConfig.from_file(CONFIGS / "default_128kb.json").session
+    assert "At most 3 short sentences" in session.persona_prompt
+    assert "Always keep warnings, risks and the user's own rules, limits and health facts" in session.persona_prompt
+    assert session.profile_max_user == 48
