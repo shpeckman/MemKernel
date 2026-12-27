@@ -70,6 +70,8 @@ Each platform runs `test_capi` and `pytest`. It then installs the finished wheel
 
 CI has no GGUF models and no real GPU, so the tests that load models skip themselves. Embedding and reranking on CUDA, on Metal and on the CPU have to be checked by hand.
 
+The Linux x86_64 build also asks DeepSeek six questions and checks the replies, if the repository has a `DEEPSEEK_API_KEY` secret (`gh secret set DEEPSEEK_API_KEY`). Pull requests and tags skip this check.
+
 The macOS binaries are built for macOS 14 (`MACOSX_DEPLOYMENT_TARGET` in the workflow) and carry an ad-hoc signature. They are not notarized.
 
 ## The DeepSeek Harness plugin
