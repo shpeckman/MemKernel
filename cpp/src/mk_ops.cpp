@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <set>
 #include <unordered_set>
 
 namespace mk {
@@ -52,11 +53,20 @@ COMPACTNESS & CONTEXT RULE: Pack all key technical fields from ONE output into 1
 2. User event label: Preserve the user's own language/event label from `User request context` (e.g. `"压测日志"`, `"load-test log"`, `"CI failure"`, `"depscan"`) in `fact` so later queries in the user's language match directly.
 3. Verbatim literals: Preserve EVERY key identifier, host, db name, bucket, config file path, parameter/timeout value, CVE, file:line, port, and error code verbatim. If no objective technical fact exists, return `{"ops": []}`.)MK";
 
-const char * const kConflictSys = R"MK(You compare NEW memory facts with OLD stored facts and report ONLY the OLD facts that a NEW fact makes outdated.
-Output a JSON object {"verdicts": [{"new": 0, "old": 12, "relation": "replaces", "remaining": ""}]} using the numbers shown in `[new=N]` and `[old=ID]`.
-- `replaces`: NEW gives a different current value for the same attribute of the same subject, and nothing else in OLD is still worth keeping. `remaining` is "".
-- `partly`: NEW makes one part of OLD outdated, but OLD also states other details that still hold and that NEW does not repeat. `remaining` is OLD rewritten without the outdated part, copying every still-valid detail verbatim and adding nothing.
-Leave a pair out when both facts can be true at the same time: separate events, purchases, trips or incidents; different people, services or environments; a different attribute; one more item in a list (another language, hobby or pet). Leave it out when you are unsure. Return {"verdicts": []} if nothing is outdated.)MK";
+const char * const kConflictSys = R"MK(You compare NEW memory facts with OLD stored facts and decide which OLD facts a NEW fact makes outdated. `said` is the user's own message behind a NEW fact: use it to tell an update ("now", "instead", "moved") from an addition ("also", "another").
+Output a JSON object {"verdicts": [...]}. Each verdict has the numbers from `[new=N]` and `[old=ID]`, then these fields in this order:
+- `clash`: the question that NEW and OLD answer differently although it has only one correct answer at a time. Write it in the language of OLD and name its subject, e.g. "Where is printer A?", "Who runs the print shop?", "How much paper does tray 2 hold?". If the one it is about has a name, use the name: "Where does Kim work?", never "Where does the user's colleague work?", since the user can have several. "" if there is none: facts about people, places, devices or services with different names answer different questions ("Where is printer A?" / "Where is printer B?"), and so do separate events, purchases or trips and items of a list (languages, hobbies, pets).
+- `remaining`: the details of OLD that NEW neither changes nor repeats (a place, time, amount, identifier, habit), copied verbatim into a complete sentence without the outdated value, in the SAME language as OLD (Chinese stays Chinese)—never translate! "" if nothing is left or there is no clash.
+- `relation`:
+  - `separate`: no clash, or you are unsure.
+  - `partly`: there is a clash and `remaining` is not empty.
+  - `replaces`: there is a clash and nothing remains.
+Examples:
+- NEW "User's colleague Ada works in Rome." OLD "User's colleague Kim works in Oslo." -> clash "", remaining "", separate (two colleagues; the same goes for relatives, friends, pets, customers and devices with their own names)
+- NEW "Ada runs the print shop." OLD "Kim runs the print shop, which opens at 8:00." -> clash "Who runs the print shop?", remaining "The print shop opens at 8:00.", partly
+- NEW "用户的同事小张喝茶。" OLD "用户的同事小王喝咖啡。" -> clash "", remaining "", separate
+- NEW "User bought a lamp in May." OLD "User bought a chair in March." -> clash "", remaining "", separate
+An OLD fact marked `claimed` was picked for replacement by a quick first pass that is often wrong: ALWAYS give a verdict for it, including `separate`. For other OLD facts leave `separate` out. Return {"verdicts": []} if there is nothing to report.)MK";
 
 const char * const kSleepSys = R"MK(You audit a cluster of active long-term memories sharing the same entity inside a compact fixed-byte memory kernel.
 Given `[id=N] (day=D, src=..., owner=..., tier=...) text`, output JSON `{"ops": [...]}` ONLY to resolve contradictions or remove strict duplicates:
@@ -130,11 +140,12 @@ const json & conflict_schema() {
                 {"items", {
                     {"type", "object"},
                     {"additionalProperties", false},
-                    {"required", {"new", "old", "relation", "remaining"}},
+                    {"required", {"new", "old", "clash", "remaining", "relation"}},
                     {"properties", {
                         {"new", {{"type", "integer"}}},
                         {"old", {{"type", "integer"}}},
-                        {"relation", {{"type", "string"}, {"enum", {"replaces", "partly"}}}},
+                        {"clash", {{"type", "string"}}},
+                        {"relation", {{"type", "string"}, {"enum", {"separate", "partly", "replaces"}}}},
                         {"remaining", {{"type", "string"}}},
                     }},
                 }},
@@ -589,6 +600,212 @@ bool spoken_number_in_source(const std::string & digits, const std::vector<std::
     return contains_cn_integer(hay_cps, split_utf8_cps(reading));
 }
 
+// True when text says nothing that source does not: all hard literals and at least three quarters of the words are there.
+bool is_covered(const std::string & text, const std::string & source) {
+    if (!check_hard_literal_provenance(text, {source}).first) return false;
+    const auto source_list = split_lex_words(norm_key(source));
+    const std::unordered_set<std::string> source_words(source_list.begin(), source_list.end());
+    const auto words = split_lex_words(norm_key(text));
+    const auto shared = std::count_if(words.begin(), words.end(), [&](const std::string & w) { return source_words.count(w) != 0; });
+    return 4 * static_cast<size_t>(shared) >= 3 * words.size();
+}
+
+// One new fact and the stored facts it may make outdated.
+struct Conflict {
+    struct Old {
+        uint16_t iid;
+        int32_t day;
+        ItemSrc src;
+        std::string text;
+        bool claimed;  // the LLM already chose to replace it, so the judge must give a verdict
+    };
+    uint16_t iid;
+    ItemSrc src;
+    std::string text;
+    std::string said;  // the message the fact came from, if known
+    std::vector<Old> olds;
+    bool trust_claims;  // retire claimed facts that get no verdict
+};
+
+struct ConflictOutcome {
+    bool answered = true;
+    int32_t lock_blocked = 0;
+    int32_t refused = 0;                                  // claimed facts that stay
+    std::vector<std::pair<uint16_t, uint16_t>> resolved;  // (new item, outdated item)
+};
+
+// Asks the LLM about all conflicts in one call and applies the verdicts. Changes no fact it got no usable answer for,
+// except claimed ones with trust_claims. Never throws on LLM errors.
+ConflictOutcome settle_conflicts(
+    LLMClient & llm, const OpsConfig & cfg, Store & store,
+    const std::vector<Conflict> & conflicts, const std::string & session_id, const std::string & tag
+) {
+    ConflictOutcome out;
+    struct Verdict {
+        size_t n;
+        const Conflict::Old * old;
+        std::string relation;
+        std::string rest;
+    };
+    std::vector<Verdict> accepted;
+    std::set<std::pair<size_t, uint16_t>> judged;
+
+    // Asks about every pair, or only about the claimed ones that have no verdict yet. Returns false without a usable reply.
+    auto ask = [&](bool only_open_claims) {
+        std::string msg;
+        for (size_t n = 0; n < conflicts.size(); ++n) {
+            const Conflict & c = conflicts[n];
+            std::string lines;
+            for (const auto & o : c.olds) {
+                if (only_open_claims && (!o.claimed || judged.count({n, o.iid}))) continue;
+                lines += "  [old=" + std::to_string(o.iid) + "] (day=" + std::to_string(o.day) + ", src=" + src_name(o.src) +
+                         (o.claimed ? ", claimed) " : ") ") + o.text + "\n";
+            }
+            if (lines.empty()) continue;
+            msg += "[new=" + std::to_string(n) + "] (src=" + src_name(c.src) + ") " + c.text + "\n";
+            if (!c.said.empty() && c.said != c.text) msg += "  said: \"" + utf8_slice_codepoints(c.said, 240) + "\"\n";
+            msg += lines;
+        }
+        if (msg.empty()) return true;
+
+        json msgs = json::array({
+            {{"role", "system"}, {"content", kConflictSys}},
+            {{"role", "user"}, {"content", msg}},
+        });
+        ChatRequestOptions co;
+        co.model = cfg.model;
+        co.max_tokens = 2 * cfg.extract_max_tokens;  // one verdict per pair, so replies can be longer than an extraction
+        co.temperature = 0.0;
+        co.session_id = session_id;
+        co.tag = tag;
+        std::optional<json> obj;
+        try {
+            obj = llm.chat_json(msgs, "memkernel_conflicts", conflict_schema(), co).first;
+        } catch (...) {
+            return false;
+        }
+        if (!obj.has_value() || !obj->contains("verdicts") || !(*obj)["verdicts"].is_array()) return false;
+
+        for (const auto & v : (*obj)["verdicts"]) {
+            if (!v.is_object() || !v.contains("new") || !v.contains("old") || !v["new"].is_number_integer() || !v["old"].is_number_integer()) continue;
+            const int64_t n = v["new"].get<int64_t>();
+            const int64_t old_id = v["old"].get<int64_t>();
+            if (n < 0 || static_cast<size_t>(n) >= conflicts.size()) continue;
+            const auto & olds = conflicts[static_cast<size_t>(n)].olds;
+            const auto old = std::find_if(olds.begin(), olds.end(), [&](const auto & o) { return o.iid == old_id; });
+            if (old == olds.end()) continue;
+
+            std::string relation = v.contains("relation") ? json_to_string_loose(v["relation"]) : "";
+            std::string rest = clean_text(v.contains("remaining") ? json_to_string_loose(v["remaining"]) : "");
+            // The rest must be a real reduction of the old fact and may not bring in anything new.
+            const bool has_rest = !rest.empty() && norm_key(rest) != norm_key(old->text) &&
+                rest.size() <= old->text.size() && is_covered(rest, old->text);
+            if (relation == "replaces" && has_rest) relation = "partly";
+            if (relation != "separate" && relation != "replaces" && !(relation == "partly" && has_rest)) continue;
+            if (judged.emplace(static_cast<size_t>(n), old->iid).second) {
+                accepted.push_back({static_cast<size_t>(n), &*old, std::move(relation), std::move(rest)});
+            }
+        }
+        return true;
+    };
+
+    out.answered = ask(false);
+    if (out.answered) out.answered = ask(true);  // models sometimes skip a claimed pair
+    if (!out.answered) store.count_event("conflict_check_errors");
+
+    // A claim without a usable verdict stands when the caller trusts it.
+    for (size_t n = 0; n < conflicts.size(); ++n) {
+        if (!conflicts[n].trust_claims) continue;
+        for (const auto & o : conflicts[n].olds) {
+            if (o.claimed && !judged.count({n, o.iid})) accepted.push_back({n, &o, "replaces", ""});
+        }
+    }
+    // Trims go first, so a detail survives when two new facts touch the same old one.
+    std::stable_partition(accepted.begin(), accepted.end(), [](const Verdict & v) { return v.relation == "partly"; });
+    for (const auto & v : accepted) {
+        const Conflict & c = conflicts[v.n];
+        if (v.relation == "separate") {
+            if (v.old->claimed) {
+                out.refused += 1;
+                store.count_event("replacements_refused");
+            }
+            continue;
+        }
+        if (store.read_item_text(c.iid) != c.text) continue;
+        try {
+            const bool done = v.relation == "partly"
+                ? store.revise_item(v.old->iid, v.old->text, v.rest, c.src) != kNone16
+                : store.retire_item(v.old->iid, v.old->text, c.src, c.iid);
+            if (!done) continue;
+            out.resolved.emplace_back(c.iid, v.old->iid);
+            store.count_event("conflicts_resolved");
+        } catch (const SourceLockError &) {
+            out.lock_blocked += 1;
+        } catch (const WriteRejectedError &) {
+            // No room for the trimmed fact: the old one stays whole.
+        }
+    }
+    return out;
+}
+
+// A fact this batch wrote, with the stored facts the LLM meant it to replace.
+struct NewFact {
+    uint16_t iid;
+    size_t turn;
+    ItemSrc src;
+    std::string text;
+    std::vector<uint16_t> named;
+    bool raw = false;  // the user's own words, stored because the extracted fact was rejected
+};
+
+// Pairs each new fact with the facts it was meant to replace and with similar older ones of equal or lower trust.
+std::vector<Conflict> find_conflicts(
+    Store & store, const OpsConfig & cfg, const std::vector<NewFact> & facts, const std::vector<Turn> & turns
+) {
+    std::unordered_map<uint16_t, size_t> batch_turn;
+    for (const auto & f : facts) batch_turn[f.iid] = f.turn;
+    std::unordered_map<uint16_t, ActiveItemInfo> by_id;
+    for (auto & info : store.active_items(false)) by_id.emplace(info.item_id, std::move(info));
+
+    ReadOptions ro;
+    ro.record_hits = false;
+    ro.use_reranker = false;
+    ro.include_history = false;
+    ro.token_budget = 600;
+
+    const size_t max_cand = static_cast<size_t>(std::max(0, cfg.conflict_max_candidates));
+    std::vector<Conflict> out;
+    for (const auto & f : facts) {
+        const auto self = by_id.find(f.iid);
+        if (self == by_id.end() || self->second.text != f.text) continue;
+        Conflict c{f.iid, f.src, f.text, f.src == ItemSrc::U ? clean_text(turns[f.turn].user) : "", {}, !f.raw};
+        auto add = [&](uint16_t iid, bool claimed) {
+            const auto it = by_id.find(iid);
+            if (iid == f.iid || it == by_id.end() || !can_override(f.src, it->second.src)) return;
+            if (std::any_of(c.olds.begin(), c.olds.end(), [&](const auto & o) { return o.iid == iid; })) return;
+            c.olds.push_back({iid, it->second.day, it->second.src, it->second.text, claimed});
+        };
+        for (uint16_t iid : f.named) add(iid, true);
+
+        std::unordered_set<std::string> ents;
+        for (const auto & e : self->second.entities) {
+            const std::string k = norm_key(e);
+            if (k != "user" && k != "assistant" && k != "other" && k != "tool") ents.insert(k);
+        }
+        for (const auto & h : store.read(f.text, ro).hits) {
+            if (c.olds.size() >= max_cand) break;
+            if (h.kind == ItemKind::STYLE_FOCUS || (h.kind == ItemKind::EPISODIC && h.src == ItemSrc::T)) continue;
+            const auto sib = batch_turn.find(h.item_id);
+            if (sib != batch_turn.end() && sib->second >= f.turn) continue;  // not older than this fact
+            const bool related = h.dense_score >= cfg.conflict_min_sim ||
+                std::any_of(h.entities.begin(), h.entities.end(), [&](const std::string & e) { return ents.count(norm_key(e)) != 0; });
+            if (related) add(h.item_id, false);
+        }
+        if (!c.olds.empty()) out.push_back(std::move(c));
+    }
+    return out;
+}
+
 }  // namespace
 
 // ================================================================ Hard-literal provenance guard (calendar-anchor aware)
@@ -953,7 +1170,7 @@ MicroBatchResult MicroBatchUpdater::process(
                         if (iid != kNone16) {
                             for (size_t ti : t_indices) res.per_turn_ids[ti].push_back(iid);
                             raw_turns[t_indices[0]] = new_facts.size();
-                            new_facts.push_back({iid, t_indices[0], src, store.read_item_text(iid), target_ids});
+                            new_facts.push_back({iid, t_indices[0], src, store.read_item_text(iid), target_ids, true});
                         }
                     }
                 }
@@ -964,7 +1181,13 @@ MicroBatchResult MicroBatchUpdater::process(
         store.advance_day(turns[t_indices.back()].day);
         try {
             uint16_t iid = kNone16;
-            if ((op == "SUPERSEDE" || op == "MERGE") && !target_ids.empty()) {
+            std::vector<uint16_t> claimed;
+            if (op == "SUPERSEDE" && cfg_.conflict_check_enabled && store.can_replace(target_ids, src)) {
+                // Keep the old facts until the conflict check confirms that nothing in them still holds.
+                iid = store.write_item(fact, ItemKind::FACT, src, owner, tier, ents, kNone16, 0, true, {target_ids.begin(), target_ids.end()});
+                claimed = target_ids;
+                consumed_ids.insert(target_ids.begin(), target_ids.end());
+            } else if ((op == "SUPERSEDE" || op == "MERGE") && !target_ids.empty()) {
                 iid = store.supersede_items(
                     target_ids, fact, src, owner, tier, ents, ItemKind::FACT, (op == "MERGE")
                 );
@@ -976,7 +1199,7 @@ MicroBatchResult MicroBatchUpdater::process(
                 consumed_ids.insert(iid);
                 res.n_ops += 1;
                 for (size_t ti : t_indices) res.per_turn_ids[ti].push_back(iid);
-                new_facts.push_back({iid, t_indices.back(), src, store.read_item_text(iid), {}});
+                new_facts.push_back({iid, t_indices.back(), src, store.read_item_text(iid), std::move(claimed)});
             }
         } catch (const SourceLockError &) {
             res.lock_blocked += 1;
@@ -1146,117 +1369,16 @@ MicroBatchResult MicroBatchUpdater::process(
         }
     }
 
-    // 5. Conflict check: the extractor may ADD a new value without replacing the old one
+    // 5. Conflict check: the extractor may replace a fact that still holds, or ADD a new value next to the old one
     if (cfg_.conflict_check_enabled && llm_ && !new_facts.empty()) {
-        try {
-            resolve_conflicts(store, new_facts, session_id, res);
-        } catch (...) {
-            store.count_event("conflict_check_errors");  // non-fatal: the new facts are already stored
-        }
+        const auto outcome = settle_conflicts(
+            *llm_, cfg_, store, find_conflicts(store, cfg_, new_facts, turns), session_id, "micro_batch_conflict"
+        );
+        res.conflicts_resolved = static_cast<int32_t>(outcome.resolved.size());
+        res.replacements_refused = outcome.refused;
+        res.lock_blocked += outcome.lock_blocked;
     }
     return res;
-}
-
-void MicroBatchUpdater::resolve_conflicts(
-    Store & store,
-    const std::vector<NewFact> & facts,
-    const std::string & session_id,
-    MicroBatchResult & res
-) {
-    std::unordered_map<uint16_t, size_t> batch_turn;
-    for (const auto & f : facts) batch_turn[f.iid] = f.turn;
-
-    ReadOptions ro;
-    ro.record_hits = false;
-    ro.use_reranker = false;
-    ro.include_history = false;
-    ro.token_budget = 600;
-
-    const size_t max_cand = static_cast<size_t>(std::max(0, cfg_.conflict_max_candidates));
-    std::unordered_map<uint16_t, std::string> old_texts;
-    std::vector<std::unordered_set<uint16_t>> pairs(facts.size());
-    std::string msg;
-    for (size_t n = 0; n < facts.size(); ++n) {
-        const NewFact & f = facts[n];
-        if (store.read_item_text(f.iid) != f.text) continue;  // replaced later in the same batch
-
-        std::unordered_set<std::string> ents;
-        for (const auto & e : store.item_entities(f.iid)) {
-            const std::string k = norm_key(e);
-            if (k != "user" && k != "assistant" && k != "other" && k != "tool") ents.insert(k);
-        }
-        std::string lines;
-        auto add_old = [&](uint16_t iid, int32_t day, ItemSrc src, const std::string & text) {
-            if (iid == f.iid || !can_override(f.src, src) || !pairs[n].insert(iid).second) return;
-            old_texts[iid] = text;
-            lines += "  [old=" + std::to_string(iid) + "] (day=" + std::to_string(day) + ", src=" + src_name(src) + ") " + text + "\n";
-        };
-        const auto hits = store.read(f.text, ro).hits;
-        if (!f.named.empty()) {
-            for (const auto & info : store.active_items(false)) {
-                if (std::find(f.named.begin(), f.named.end(), info.item_id) != f.named.end()) {
-                    add_old(info.item_id, info.day, info.src, info.text);
-                }
-            }
-        }
-        for (const auto & h : hits) {
-            if (pairs[n].size() >= max_cand) break;
-            if (h.kind == ItemKind::STYLE_FOCUS || (h.kind == ItemKind::EPISODIC && h.src == ItemSrc::T)) continue;
-            const auto sib = batch_turn.find(h.item_id);
-            if (sib != batch_turn.end() && sib->second >= f.turn) continue;  // not older than this fact
-            const bool related = h.dense_score >= cfg_.conflict_min_sim ||
-                std::any_of(h.entities.begin(), h.entities.end(), [&](const std::string & e) { return ents.count(norm_key(e)) != 0; });
-            if (related) add_old(h.item_id, h.day, h.src, h.text);
-        }
-        if (!lines.empty()) msg += "[new=" + std::to_string(n) + "] (src=" + src_name(f.src) + ") " + f.text + "\n" + lines;
-    }
-    if (msg.empty()) return;
-
-    json msgs = json::array({
-        {{"role", "system"}, {"content", kConflictSys}},
-        {{"role", "user"}, {"content", msg}},
-    });
-    ChatRequestOptions co;
-    co.model = cfg_.model;
-    co.max_tokens = std::min<int32_t>(cfg_.extract_max_tokens, 1024);
-    co.temperature = 0.0;
-    co.session_id = session_id;
-    co.tag = "micro_batch_conflict";
-    auto [obj, _resp] = llm_->chat_json(msgs, "memkernel_conflicts", conflict_schema(), co);
-    if (!obj.has_value() || !obj->contains("verdicts") || !(*obj)["verdicts"].is_array()) {
-        store.count_event("conflict_check_errors");
-        return;
-    }
-
-    for (const auto & v : (*obj)["verdicts"]) {
-        if (!v.is_object() || !v.contains("new") || !v.contains("old") || !v["new"].is_number_integer() || !v["old"].is_number_integer()) continue;
-        const int64_t n = v["new"].get<int64_t>();
-        const int64_t old_id = v["old"].get<int64_t>();
-        if (n < 0 || static_cast<size_t>(n) >= facts.size() || old_id < 0 || old_id >= store.layout().M) continue;
-        const NewFact & f = facts[static_cast<size_t>(n)];
-        const uint16_t oid = static_cast<uint16_t>(old_id);
-        if (!pairs[static_cast<size_t>(n)].count(oid) || store.read_item_text(f.iid) != f.text) continue;
-
-        const std::string & old_text = old_texts[oid];
-        const std::string relation = v.contains("relation") ? json_to_string_loose(v["relation"]) : "";
-        try {
-            if (relation == "replaces") {
-                if (!store.retire_item(oid, old_text, f.src)) continue;
-            } else if (relation == "partly") {
-                const std::string rest = clean_text(v.contains("remaining") ? json_to_string_loose(v["remaining"]) : "");
-                // The rest must be a real reduction of the old fact and may not bring in anything new.
-                if (rest.empty() || norm_key(rest) == norm_key(old_text) || rest.size() > old_text.size() ||
-                    !check_hard_literal_provenance(rest, {old_text}).first) continue;
-                if (store.revise_item(oid, old_text, rest, f.src) == kNone16) continue;
-            } else {
-                continue;
-            }
-            res.conflicts_resolved += 1;
-            store.count_event("conflicts_resolved");
-        } catch (const SourceLockError &) {
-            res.lock_blocked += 1;
-        }
-    }
 }
 
 // ================================================================ NightlyConsolidator
@@ -1276,6 +1398,9 @@ SleepResult NightlyConsolidator::sleep(
     res.pressure_before = py_round(store.pressure(), 4);
 
     std::unordered_set<uint16_t> unreviewed;  // clusters that stay flagged for the next sleep
+    std::vector<Conflict> claims;             // replacements that wait for the conflict check
+    std::set<std::pair<uint16_t, uint16_t>> claimed_pairs;
+    std::unordered_set<uint16_t> claim_clusters;
     if (cfg_.sleep_enabled && llm_) {
         auto clusters = store.dirty_canonical_clusters();
         const size_t max_cl = static_cast<size_t>(std::max(0, cfg_.sleep_max_clusters));
@@ -1299,11 +1424,9 @@ SleepResult NightlyConsolidator::sleep(
             res.n_clusters += 1;
             const std::string ent_name = store.get_entity_name(cid);
             std::string lines;
-            std::vector<std::string> src_texts;
             size_t total_src_bytes = 0;
             for (uint16_t iid : alive) {
                 const auto & info = by_id[iid];
-                src_texts.push_back(info.text);
                 total_src_bytes += info.text.size();
                 if (!lines.empty()) lines += '\n';
                 lines += "[id=" + std::to_string(iid) + "] (day=" + std::to_string(info.day) +
@@ -1369,12 +1492,46 @@ SleepResult NightlyConsolidator::sleep(
                             res.ops_rejected += 1;
                             continue;
                         }
+                        int32_t dropped = 0;
                         for (uint16_t tid : tids) {
+                            const bool covered = std::any_of(alive.begin(), alive.end(), [&](uint16_t a) {
+                                return !tid_set.count(a) && !consumed.count(a) &&
+                                       raw_items[a].status == static_cast<uint8_t>(ItemStatus::ACTIVE) &&
+                                       can_override(by_id[a].src, by_id[tid].src) && is_covered(by_id[tid].text, by_id[a].text);
+                            });
+                            if (!covered) continue;
                             store.delete_item(tid);
                             consumed.insert(tid);
+                            dropped += 1;
                         }
-                        res.ops_applied += 1;
+                        (dropped > 0 ? res.ops_applied : res.ops_rejected) += 1;
                         continue;
+                    }
+
+                    // Trust guard: a lower-trust fact never replaces a higher-trust one or gets merged into it.
+                    if (op == "SUPERSEDE" || op == "MERGE") {
+                        const uint16_t newest = *std::max_element(tids.begin(), tids.end(), [&](uint16_t a, uint16_t b) {
+                            return raw_items[a].created < raw_items[b].created;
+                        });
+                        const ItemSrc top = meta_src(raw_items[newest].meta);
+                        const bool allowed = tids.size() >= 2 && std::all_of(tids.begin(), tids.end(), [&](uint16_t tid) {
+                            const ItemSrc s = meta_src(raw_items[tid].meta);
+                            return op == "MERGE" ? s == top : can_override(top, s);
+                        });
+                        if (!allowed) {
+                            res.ops_rejected += 1;
+                            continue;
+                        }
+                        if (op == "SUPERSEDE" && cfg_.conflict_check_enabled) {
+                            Conflict c{newest, top, by_id[newest].text, "", {}, false};
+                            for (uint16_t tid : tids) {
+                                if (tid == newest || !claimed_pairs.emplace(newest, tid).second) continue;
+                                c.olds.push_back({tid, by_id[tid].day, by_id[tid].src, by_id[tid].text, true});
+                            }
+                            if (!c.olds.empty()) claims.push_back(std::move(c));
+                            claim_clusters.insert(cid);
+                            continue;
+                        }
                     }
 
                     std::string fact = clean_text(op_d.contains("fact") ? json_to_string_loose(op_d["fact"]) : "");
@@ -1444,18 +1601,22 @@ SleepResult NightlyConsolidator::sleep(
                         }
                     }
 
+                    ItemSrc eff_src = meta_src(raw_items[tids[0]].meta);
+                    for (uint16_t tid : tids) {
+                        ItemSrc s = meta_src(raw_items[tid].meta);
+                        if (src_rank(s) > src_rank(eff_src)) eff_src = s;
+                    }
                     if (cfg_.provenance_check) {
+                        // The new text gets eff_src, so its literals must come from facts at least that trusted.
+                        std::vector<std::string> src_texts;
+                        for (uint16_t a : alive) {
+                            if (can_override(by_id[a].src, eff_src)) src_texts.push_back(by_id[a].text);
+                        }
                         auto [ok, _miss] = check_hard_literal_provenance(fact, src_texts);
                         if (!ok) {
                             res.ops_rejected += 1;
                             continue;
                         }
-                    }
-
-                    ItemSrc eff_src = meta_src(raw_items[tids[0]].meta);
-                    for (uint16_t tid : tids) {
-                        ItemSrc s = meta_src(raw_items[tid].meta);
-                        if (src_rank(s) > src_rank(eff_src)) eff_src = s;
                     }
                     ItemOwner owner = op_d.contains("owner") ? parse_owner(op_d["owner"]) : ItemOwner::USER;
                     ItemTier tier = op_d.contains("tier") ? parse_tier(op_d["tier"]) : ItemTier::DURABLE;
@@ -1486,6 +1647,16 @@ SleepResult NightlyConsolidator::sleep(
                 unreviewed.insert(cid);
             }
         }
+    }
+
+    if (!claims.empty()) {
+        size_t n_claims = 0;
+        for (const auto & c : claims) n_claims += c.olds.size();
+        const auto outcome = settle_conflicts(*llm_, cfg_, store, claims, session_id, "sleep_conflict");
+        if (!outcome.answered) unreviewed.insert(claim_clusters.begin(), claim_clusters.end());
+        for (const auto & [new_id, old_id] : outcome.resolved) res.lineage.emplace_back(new_id, std::vector<uint16_t>{old_id});
+        res.ops_applied += static_cast<int32_t>(outcome.resolved.size());
+        res.ops_rejected += static_cast<int32_t>(n_claims - outcome.resolved.size());
     }
 
     if (cfg_.update_style_focus && llm_) {

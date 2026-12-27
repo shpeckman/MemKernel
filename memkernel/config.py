@@ -175,7 +175,7 @@ class OpsConfig:
     residual_audit_enabled: bool = True
     residual_cov_threshold: float = 0.65
     residual_uncovered_ratio: float = 0.55
-    conflict_check_enabled: bool = True   # ask the LLM whether new facts make similar stored facts outdated
+    conflict_check_enabled: bool = True   # ask the LLM to confirm replacements and find outdated facts
     conflict_max_candidates: int = 4      # stored facts compared with each new fact
     conflict_min_sim: float = 0.5         # embedding similarity needed when the two facts share no entity
     model: Optional[str] = None  # Optional override model for background memory ops

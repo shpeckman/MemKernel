@@ -569,7 +569,7 @@ Store::Store(const StoreConfig & cfg, ModelProvider provider)
         {"writes", 0}, {"supersedes", 0}, {"merges", 0}, {"evictions", 0},
         {"tx_commits", 0}, {"tx_rollbacks", 0}, {"lock_blocks", 0}, {"compactions", 0},
         {"reads", 0}, {"zero_inject_reads", 0}, {"archived_history", 0},
-        {"targets_unresolved", 0}, {"conflicts_resolved", 0}, {"conflict_check_errors", 0},
+        {"targets_unresolved", 0}, {"conflicts_resolved", 0}, {"conflict_check_errors", 0}, {"replacements_refused", 0},
     };
     check_inv_unlocked();
 }
@@ -1848,9 +1848,22 @@ bool Store::can_retire_unlocked(uint16_t item_id, const std::string & expected_t
     return true;
 }
 
-bool Store::retire_item(uint16_t item_id, const std::string & expected_text, ItemSrc by_src) {
+bool Store::can_replace(const std::vector<uint16_t> & item_ids, ItemSrc by_src) const {
+    ReadGuard lk(*this);
+    return std::all_of(item_ids.begin(), item_ids.end(), [&](uint16_t id) {
+        return id >= static_cast<uint16_t>(layout_.M) || items_[id].status != static_cast<uint8_t>(ItemStatus::ACTIVE) ||
+               can_override(by_src, meta_src(items_[id].meta));
+    });
+}
+
+bool Store::retire_item(uint16_t item_id, const std::string & expected_text, ItemSrc by_src, uint16_t successor) {
     WriteGuard lk(*this);
     if (!can_retire_unlocked(item_id, expected_text, by_src)) return false;
+    if (successor != item_id && successor < static_cast<uint16_t>(layout_.M) &&
+        items_[successor].status == static_cast<uint8_t>(ItemStatus::ACTIVE)) {
+        items_[successor].useful_hits = static_cast<uint16_t>(
+            std::min<uint32_t>(65535u, uint32_t(items_[successor].useful_hits) + items_[item_id].useful_hits));
+    }
     if (keeps_history_unlocked()) archive_item_unlocked(item_id, pack_ts(cur_day_, tick_));
     else delete_item_unlocked(item_id);
     {

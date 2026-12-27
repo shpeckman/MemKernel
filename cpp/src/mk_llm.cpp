@@ -1027,6 +1027,49 @@ LLMResponse LLMClient::chat(const json & messages, const ChatRequestOptions & op
     return resp;
 }
 
+namespace {
+
+// Compact example of a JSON schema for the prompt, e.g. {"ops":[{"op":"ADD|NOOP","target_ids":[0],"fact":"..."}]}.
+// Fields follow the order of "required" (a json object sorts its keys), because models write them in the order shown:
+// the decision has to come before the text that depends on it.
+std::string schema_shape(const json & schema) {
+    if (!schema.is_object()) return "";
+    if (schema.contains("enum") && schema["enum"].is_array()) {
+        std::string alts;
+        for (const auto & e : schema["enum"]) {
+            if (!alts.empty()) alts += '|';
+            alts += e.is_string() ? e.get<std::string>() : e.dump();
+        }
+        return json(alts).dump();
+    }
+    const std::string type = (schema.contains("type") && schema["type"].is_string()) ? schema["type"].get<std::string>() : "";
+    if (type == "object" && schema.contains("properties") && schema["properties"].is_object()) {
+        const json & props = schema["properties"];
+        std::vector<std::string> keys;
+        if (schema.contains("required") && schema["required"].is_array()) {
+            for (const auto & k : schema["required"]) {
+                if (k.is_string() && props.contains(k.get<std::string>())) keys.push_back(k.get<std::string>());
+            }
+        }
+        for (const auto & [key, sub] : props.items()) {
+            if (std::find(keys.begin(), keys.end(), key) == keys.end()) keys.push_back(key);
+        }
+        std::string out;
+        for (const auto & key : keys) {
+            if (!out.empty()) out += ',';
+            out += json(key).dump() + ":" + schema_shape(props[key]);
+        }
+        return "{" + out + "}";
+    }
+    if (type == "array") return "[" + (schema.contains("items") ? schema_shape(schema["items"]) : std::string()) + "]";
+    if (type == "integer" || type == "number") return "0";
+    if (type == "boolean") return "false";
+    if (type == "string") return "\"...\"";
+    return type.empty() ? "" : "null";
+}
+
+}  // namespace
+
 std::pair<std::optional<json>, LLMResponse> LLMClient::chat_json(
     const json & messages,
     const std::string & schema_name,
@@ -1047,10 +1090,13 @@ std::pair<std::optional<json>, LLMResponse> LLMClient::chat_json(
         } else {
             req_opts.response_format = std::nullopt;
         }
-        // Without a schema the prompt must ask for JSON itself; json_object APIs answer HTTP 400 if it never says "json".
+        // The API does not get the schema in these modes, so the prompt must ask for JSON (json_object APIs answer HTTP 400
+        // if it never says "json") and name the fields, or models leave some out.
         if (req_msgs.is_array() && !req_msgs.empty() && req_msgs.back().is_object()) {
+            const std::string shape = schema_shape(schema);
             std::string prev = req_msgs.back().value("content", std::string(""));
-            req_msgs.back()["content"] = prev + "\n\nRespond ONLY with a valid JSON object.";
+            req_msgs.back()["content"] = prev + "\n\nRespond ONLY with a valid JSON object." +
+                (shape.empty() ? std::string() : " Give every field shown in this shape: " + shape);
         }
     }
 
