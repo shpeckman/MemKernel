@@ -22,7 +22,7 @@ struct OpsConfig {
     int32_t evict_chunk = 6;
     int32_t k_ctx = 28;
     bool include_core_in_ctx = true;
-    int32_t extract_max_tokens = 1024;
+    int32_t extract_max_tokens = 2048;
     bool tool_extract_enabled = true;
     int32_t tool_extract_max_tokens = 512;
     bool tool_fallback_raw = true;

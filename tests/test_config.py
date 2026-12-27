@@ -58,3 +58,11 @@ def test_deepseek_settings_match_what_its_api_accepts():
         assert cfg.llm.model == "deepseek-flash"  # deepseek-chat was retired on 2026-07-24
         assert cfg.llm.json_schema_mode == "json_object"  # json_schema is not supported
         assert cfg.llm.reasoning_effort == "none"
+
+
+def test_extraction_reply_limit_leaves_room_for_a_full_batch():
+    """A cut-off extraction reply is not valid JSON, so every fact of its batch would be lost."""
+    from memkernel import _native
+    from memkernel.config import OpsConfig
+
+    assert OpsConfig().extract_max_tokens == _native.OpsConfig().extract_max_tokens == 2048

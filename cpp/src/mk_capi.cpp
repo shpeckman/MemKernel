@@ -724,7 +724,7 @@ mk_ops_config_t mk_ops_config_default(void) {
     c.evict_chunk = 6;
     c.k_ctx = 28;
     c.include_core_in_ctx = true;
-    c.extract_max_tokens = 1024;
+    c.extract_max_tokens = 2048;
     c.tool_extract_enabled = true;
     c.tool_extract_max_tokens = 512;
     c.tool_fallback_raw = true;

@@ -162,7 +162,7 @@ class OpsConfig:
     evict_chunk: int = 6
     k_ctx: int = 28
     include_core_in_ctx: bool = True
-    extract_max_tokens: int = 1024
+    extract_max_tokens: int = 2048
     tool_extract_enabled: bool = True
     tool_extract_max_tokens: int = 512
     tool_fallback_raw: bool = True
@@ -316,7 +316,6 @@ class MemKernelConfig:
         ops = OpsConfig(
             evict_chunk=4,
             k_ctx=24 if capacity_kb <= 48 else (28 if capacity_kb <= 256 else 32),
-            extract_max_tokens=1024 if capacity_kb <= 48 else 2048,
             sleep_max_clusters=12 if capacity_kb <= 256 else 20,
         )
         session = SessionConfig(
