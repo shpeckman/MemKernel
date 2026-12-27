@@ -15,11 +15,13 @@ from .config import OpsConfig
 
 EXTRACT_SYS: str = _N.EXTRACT_SYS
 TOOL_EXTRACT_SYS: str = _N.TOOL_EXTRACT_SYS
+CONFLICT_SYS: str = _N.CONFLICT_SYS
 SLEEP_SYS: str = _N.SLEEP_SYS
 STYLE_SYS: str = _N.STYLE_SYS
 
 MICRO_BATCH_SCHEMA: dict[str, Any] = json.loads(_N.micro_batch_schema_json())
 TOOL_SCHEMA: dict[str, Any] = json.loads(_N.tool_schema_json())
+CONFLICT_SCHEMA: dict[str, Any] = json.loads(_N.conflict_schema_json())
 SLEEP_SCHEMA: dict[str, Any] = json.loads(_N.sleep_schema_json())
 
 
@@ -54,6 +56,9 @@ def _to_native_ops_cfg(cfg: OpsConfig) -> _N.OpsConfig:
     c.residual_audit_enabled = bool(cfg.residual_audit_enabled)
     c.residual_cov_threshold = float(cfg.residual_cov_threshold)
     c.residual_uncovered_ratio = float(cfg.residual_uncovered_ratio)
+    c.conflict_check_enabled = bool(cfg.conflict_check_enabled)
+    c.conflict_max_candidates = int(cfg.conflict_max_candidates)
+    c.conflict_min_sim = float(cfg.conflict_min_sim)
     c.model = str(cfg.model or "")
     return c
 
@@ -164,6 +169,8 @@ class MicroBatchUpdater:
             "lock_blocked": int(r.lock_blocked),
             "audit_triggered": int(r.audit_triggered),
             "audit_ops_added": int(r.audit_ops_added),
+            "targets_unresolved": int(r.targets_unresolved),
+            "conflicts_resolved": int(r.conflicts_resolved),
             "parse_ok": bool(r.parse_ok),
         }
 

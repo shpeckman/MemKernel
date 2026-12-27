@@ -370,6 +370,9 @@ std::vector<ChatMessage> build_probe_messages(
     const std::string & caller_system = ""
 );
 
+// Splits a norm_key() string into search words: ASCII words without stop words, CJK runs as character pairs.
+std::vector<std::string> split_lex_words(const std::string & norm_str);
+
 // ================================================================ Store (5-zone fixed-byte semantic paging engine)
 class Store {
 public:
@@ -426,7 +429,8 @@ public:
     std::vector<std::pair<uint16_t, std::vector<uint16_t>>> dirty_canonical_clusters() const;
 
     // Eviction & maintenance
-    void clear_dirty_flags();
+    // Clears the "needs a sleep review" flags, except on the canonical entities listed in keep.
+    void clear_dirty_flags(const std::unordered_set<uint16_t> & keep = {});
     int32_t compact_name_arena();
     int32_t gc_orphan_entities();
     int32_t evict_to_low_water(std::optional<double> target_water = std::nullopt);
@@ -474,6 +478,12 @@ public:
         ItemKind kind = ItemKind::FACT,
         bool is_merge = false
     );
+    // Moves an outdated item into history (or deletes it under memory pressure). Returns false when the item is gone or
+    // its text is no longer expected_text; throws SourceLockError when by_src may not override it.
+    bool retire_item(uint16_t item_id, const std::string & expected_text, ItemSrc by_src);
+    // Like retire_item(), but first stores new_text (the part that still holds) with the old item's source, owner, tier,
+    // entities and date. Returns the new item id, or kNone16 when nothing changed.
+    uint16_t revise_item(uint16_t item_id, const std::string & expected_text, const std::string & new_text, ItemSrc by_src);
     bool delete_item(uint16_t item_id);
     uint16_t write_style_focus(const std::string & text);
     std::vector<uint16_t> write_tool_output(
@@ -547,6 +557,9 @@ private:
     bool is_history_item_unlocked(uint16_t item_id) const;
 
     bool delete_item_unlocked(uint16_t item_id);
+    bool keeps_history_unlocked() const;
+    void archive_item_unlocked(uint16_t item_id, uint32_t superseded_ts);
+    bool can_retire_unlocked(uint16_t item_id, const std::string & expected_text, ItemSrc by_src);
     std::vector<double> compute_leverage_scores_unlocked() const;
     double shadow_price_unlocked() const;
     std::tuple<int32_t, double, uint32_t> eviction_key_unlocked(uint16_t iid, const std::vector<double> * leverage = nullptr) const;

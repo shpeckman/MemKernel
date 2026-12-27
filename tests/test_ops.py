@@ -158,3 +158,129 @@ def test_sleep_chronological_freshness_guard_blocks_temporal_reversal():
     rep = sleeper.sleep(st, day=3)
     assert rep["ops_rejected"] >= 1
     assert "RESOLVED" in st.read_item_text(id_new)
+
+
+def _op(op, fact, targets=(), **kw):
+    return {"op": op, "target_ids": list(targets), "src": "U", "owner": "user", "tier": "durable",
+            "entities": ["bili-fix"], "fact": fact, "turn_indices": [0], **kw}
+
+
+def _run_batch(st, ops, verdicts, turns, **cfg):
+    """Run one micro-batch with fixed extraction ops; `verdicts` answers the conflict check (list, text or exception)."""
+    def handler(msgs, kw):
+        if kw.get("tag") != "micro_batch_conflict":
+            return {"ops": ops}
+        if isinstance(verdicts, Exception):
+            raise verdicts
+        return {"verdicts": verdicts} if isinstance(verdicts, list) else verdicts
+
+    llm = MockLLMBackend(handler=handler)
+    cfg = {"conflict_min_sim": -1.0, "residual_audit_enabled": False, **cfg}
+    res = MicroBatchUpdater(llm, OpsConfig(**cfg)).process(st, [Turn(day=2, user=t) for t in turns])
+    st.verify_invariants()
+    return res, llm
+
+
+def _texts(st, history):
+    return sorted(i["text"] for i in st.active_items() if bool(i["is_history"]) == history)
+
+
+OLD = "bili-fix patches billion-context 0.1.219. It has two patch scripts."
+NEW = "bili-fix now has three patch scripts."
+
+
+def _store_with_old(src="U"):
+    st = _store()
+    st.advance_day(1)
+    return st, st.write_item(OLD, src=src, owner="user", tier="durable", entities=["bili-fix"])
+
+
+def test_conflict_check_replaces_outdated_fact_and_keeps_history():
+    st, old = _store_with_old()
+    res, llm = _run_batch(st, [_op("ADD", NEW)], [{"new": 0, "old": old, "relation": "replaces", "remaining": ""}], [NEW])
+    assert res["conflicts_resolved"] == 1
+    assert _texts(st, False) == [NEW]
+    assert _texts(st, True) == [OLD]
+    assert sum(c.get("tag") == "micro_batch_conflict" for c in llm.calls) == 1
+
+
+def test_conflict_check_keeps_the_valid_part_of_a_mixed_fact():
+    st, old = _store_with_old()
+    rest = "bili-fix patches billion-context 0.1.219."  # a substring of the old text, which must still be archived
+    res, _ = _run_batch(st, [_op("ADD", NEW)], [{"new": 0, "old": old, "relation": "partly", "remaining": rest}], [NEW])
+    assert res["conflicts_resolved"] == 1
+    assert _texts(st, False) == sorted([NEW, rest])
+    assert _texts(st, True) == [OLD]
+    kept = next(i for i in st.active_items() if i["text"] == rest)
+    assert kept["day"] == 1 and "bili-fix" in kept["entities"]
+
+
+def test_conflict_check_never_loses_facts_on_bad_answers():
+    bad = [
+        [],
+        "not json",
+        RuntimeError("offline"),
+        [{"new": 0, "old": 60000, "relation": "replaces", "remaining": ""}],
+        [{"new": 7, "old": 0, "relation": "replaces", "remaining": ""}],
+        [{"new": 0, "old": 0, "relation": "partly", "remaining": ""}],
+        [{"new": 0, "old": 0, "relation": "partly", "remaining": "bili-fix patches 9.9.9."}],
+    ]
+    for verdicts in bad:
+        st, old = _store_with_old()
+        assert old == 0
+        res, _ = _run_batch(st, [_op("ADD", NEW)], verdicts, [NEW])
+        assert res["n_ops"] == 1 and res["conflicts_resolved"] == 0, verdicts
+        assert _texts(st, False) == sorted([NEW, OLD]), verdicts
+
+
+def test_conflict_check_never_offers_user_facts_to_assistant_claims():
+    st, old = _store_with_old(src="U")
+    res, llm = _run_batch(st, [_op("ADD", NEW, src="A")], [{"new": 0, "old": old, "relation": "replaces", "remaining": ""}], [NEW])
+    assert OLD in _texts(st, False)
+    assert res["conflicts_resolved"] == 0
+    assert not any(c.get("tag") == "micro_batch_conflict" for c in llm.calls)
+
+
+def test_conflict_check_can_be_disabled():
+    st, old = _store_with_old()
+    _, llm = _run_batch(st, [_op("ADD", NEW)], [{"new": 0, "old": old, "relation": "replaces", "remaining": ""}], [NEW],
+                        conflict_check_enabled=False)
+    assert _texts(st, False) == sorted([NEW, OLD])
+    assert not any(c.get("tag") == "micro_batch_conflict" for c in llm.calls)
+
+
+def test_supersede_without_usable_target_is_counted_and_stored():
+    for targets in ([], [59], ["x"]):
+        st, _ = _store_with_old()
+        res, _ = _run_batch(st, [_op("SUPERSEDE", NEW, targets)], [], [NEW])
+        assert res["targets_unresolved"] == 1 and res["n_ops"] == 1
+        assert _texts(st, False) == sorted([NEW, OLD])
+
+
+def test_rejected_update_stores_the_right_turn_and_retires_its_target():
+    # The model invents a year and leaves out turn_indices, as DeepSeek does in json_object mode.
+    st = _store()
+    st.advance_day(1)
+    old = st.write_item("User is vegetarian.", src="U", owner="user", tier="durable", entities=["diet"])
+    op = _op("SUPERSEDE", "User eats meat again since May 2026.", [old], entities=["diet"])
+    del op["turn_indices"]
+    turns = ["I eat meat again since last month.", "What is backlash in gears?"]
+    res, _ = _run_batch(st, [op], [{"new": 0, "old": old, "relation": "replaces", "remaining": ""}], turns)
+    assert res["fabricated_rejected"] == 1 and res["conflicts_resolved"] == 1
+    assert _texts(st, False) == [turns[0]]
+
+
+def test_sleep_keeps_unreviewed_clusters_flagged():
+    def run(reply, **cfg):
+        st = _store()
+        for name in ("alpha", "beta", "gamma"):
+            for n in range(2):
+                st.write_item(f"{name} note number {n}.", src="U", owner="user", tier="durable", entities=[name])
+        before = len(st.dirty_canonical_clusters())
+        NightlyConsolidator(MockLLMBackend(handler=lambda m, k: reply), OpsConfig(update_style_focus=False, **cfg)).sleep(st, day=1)
+        return before, len(st.dirty_canonical_clusters())
+
+    before, after = run({"ops": []})
+    assert before == 3 and after == 0
+    assert run({"ops": []}, sleep_max_clusters=1)[1] == 2
+    assert run("not json")[1] == 3

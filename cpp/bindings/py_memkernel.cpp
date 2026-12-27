@@ -311,10 +311,12 @@ NB_MODULE(_native, m) {
     // Frozen prompt & schema constants (for exact parity checks)
     m.attr("EXTRACT_SYS") = mk::kExtractSys;
     m.attr("TOOL_EXTRACT_SYS") = mk::kToolExtractSys;
+    m.attr("CONFLICT_SYS") = mk::kConflictSys;
     m.attr("SLEEP_SYS") = mk::kSleepSys;
     m.attr("STYLE_SYS") = mk::kStyleSys;
     m.def("micro_batch_schema_json", []() { return mk::micro_batch_schema().dump(); });
     m.def("tool_schema_json", []() { return mk::tool_schema().dump(); });
+    m.def("conflict_schema_json", []() { return mk::conflict_schema().dump(); });
     m.def("sleep_schema_json", []() { return mk::sleep_schema().dump(); });
 
     // ---- Stage 1: GPU / llama.cpp inference
@@ -811,6 +813,9 @@ NB_MODULE(_native, m) {
         .def_rw("residual_audit_enabled", &mk::OpsConfig::residual_audit_enabled)
         .def_rw("residual_cov_threshold", &mk::OpsConfig::residual_cov_threshold)
         .def_rw("residual_uncovered_ratio", &mk::OpsConfig::residual_uncovered_ratio)
+        .def_rw("conflict_check_enabled", &mk::OpsConfig::conflict_check_enabled)
+        .def_rw("conflict_max_candidates", &mk::OpsConfig::conflict_max_candidates)
+        .def_rw("conflict_min_sim", &mk::OpsConfig::conflict_min_sim)
         .def_rw("model", &mk::OpsConfig::model);
 
     nb::class_<mk::ToolIngestResult>(m, "ToolIngestResult")
@@ -825,6 +830,8 @@ NB_MODULE(_native, m) {
         .def_ro("lock_blocked", &mk::MicroBatchResult::lock_blocked)
         .def_ro("audit_triggered", &mk::MicroBatchResult::audit_triggered)
         .def_ro("audit_ops_added", &mk::MicroBatchResult::audit_ops_added)
+        .def_ro("targets_unresolved", &mk::MicroBatchResult::targets_unresolved)
+        .def_ro("conflicts_resolved", &mk::MicroBatchResult::conflicts_resolved)
         .def_ro("parse_ok", &mk::MicroBatchResult::parse_ok);
 
     nb::class_<mk::SleepResult>(m, "SleepResult")
