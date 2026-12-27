@@ -171,6 +171,7 @@ class MicroBatchUpdater:
             "audit_ops_added": int(r.audit_ops_added),
             "targets_unresolved": int(r.targets_unresolved),
             "conflicts_resolved": int(r.conflicts_resolved),
+            "replacements_refused": int(r.replacements_refused),
             "parse_ok": bool(r.parse_ok),
         }
 

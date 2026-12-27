@@ -832,6 +832,7 @@ NB_MODULE(_native, m) {
         .def_ro("audit_ops_added", &mk::MicroBatchResult::audit_ops_added)
         .def_ro("targets_unresolved", &mk::MicroBatchResult::targets_unresolved)
         .def_ro("conflicts_resolved", &mk::MicroBatchResult::conflicts_resolved)
+        .def_ro("replacements_refused", &mk::MicroBatchResult::replacements_refused)
         .def_ro("parse_ok", &mk::MicroBatchResult::parse_ok);
 
     nb::class_<mk::SleepResult>(m, "SleepResult")

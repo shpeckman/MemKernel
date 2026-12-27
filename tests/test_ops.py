@@ -300,3 +300,156 @@ def test_sleep_keeps_unreviewed_clusters_flagged():
     assert before == 3 and after == 0
     assert run({"ops": []}, sleep_max_clusters=1)[1] == 2
     assert run("not json")[1] == 3
+
+
+def test_wrong_replacement_keeps_both_facts():
+    st = _store()
+    st.advance_day(1)
+    lena = "User's sister Lena lives in Ghent."
+    noor = "User's sister Noor lives in Bruges."
+    old = st.write_item(lena, src="U", owner="user", tier="durable", entities=["sister"])
+    res, llm = _run_batch(st, [_op("SUPERSEDE", noor, [old])], [{"new": 0, "old": old, "relation": "separate", "remaining": ""}], [noor])
+    assert res["replacements_refused"] == 1 and st.stats_counters["replacements_refused"] == 1
+    assert _texts(st, False) == sorted([lena, noor]) and _texts(st, True) == []
+    judge = next(c for c in llm.calls if c.get("tag") == "micro_batch_conflict")
+    assert "claimed" in judge["messages"][-1]["content"]
+
+
+def test_replacement_that_drops_a_detail_keeps_the_detail():
+    st, old = _store_with_old()
+    rest = "bili-fix patches billion-context 0.1.219."
+    res, _ = _run_batch(st, [_op("SUPERSEDE", NEW, [old])], [{"new": 0, "old": old, "relation": "partly", "remaining": rest}], [NEW])
+    assert res["conflicts_resolved"] == 1
+    assert _texts(st, False) == sorted([NEW, rest]) and _texts(st, True) == [OLD]
+
+
+def test_remainder_is_kept_even_if_the_verdict_says_replaces():
+    st, old = _store_with_old()
+    rest = "bili-fix patches billion-context 0.1.219."
+    _run_batch(st, [_op("SUPERSEDE", NEW, [old])], [{"new": 0, "old": old, "relation": "replaces", "remaining": rest}], [NEW])
+    assert _texts(st, False) == sorted([NEW, rest])
+
+
+def test_skipped_claims_are_asked_about_once_more():
+    st, old = _store_with_old()
+    other = st.write_item("bili-fix is written in Python.", src="U", owner="user", tier="durable", entities=["bili-fix"])
+    seen = []
+
+    def verdicts():
+        return [] if len(seen) == 1 else [{"new": 0, "old": old, "relation": "separate", "remaining": ""}]
+
+    def handler(msgs, kw):
+        if kw.get("tag") != "micro_batch_conflict":
+            return {"ops": [_op("SUPERSEDE", NEW, [old])]}
+        seen.append(msgs[-1]["content"])
+        return {"verdicts": verdicts()}
+
+    cfg = OpsConfig(conflict_min_sim=-1.0, residual_audit_enabled=False)
+    res = MicroBatchUpdater(MockLLMBackend(handler=handler), cfg).process(st, [Turn(day=2, user=NEW)])
+    assert len(seen) == 2 and f"[old={other}]" in seen[0] and f"[old={other}]" not in seen[1]
+    assert res["replacements_refused"] == 1 and OLD in _texts(st, False)
+
+
+def test_conflict_check_sees_the_users_own_words():
+    st, old = _store_with_old()
+    said = "I added one, so bili-fix now has three patch scripts."
+    _, llm = _run_batch(st, [_op("SUPERSEDE", NEW, [old])], [], [said])
+    judge = next(c for c in llm.calls if c.get("tag") == "micro_batch_conflict")
+    assert said in judge["messages"][-1]["content"]
+
+
+def test_replacement_stands_when_the_check_gives_no_verdict():
+    for verdicts in ([], "not json", RuntimeError("offline"), [{"new": 0, "old": 0, "relation": "partly", "remaining": "made up 9.9.9"}]):
+        st, old = _store_with_old()
+        assert old == 0
+        res, _ = _run_batch(st, [_op("SUPERSEDE", NEW, [old])], verdicts, [NEW])
+        assert _texts(st, False) == [NEW] and _texts(st, True) == [OLD], verdicts
+        assert res["conflicts_resolved"] == 1
+
+
+def test_assistant_claim_cannot_replace_or_join_a_user_fact():
+    st, old = _store_with_old(src="U")
+    res, _ = _run_batch(st, [_op("SUPERSEDE", NEW, [old], src="A")], [], [NEW])
+    assert res["lock_blocked"] == 1 and res["n_ops"] == 0
+    assert _texts(st, False) == [OLD]
+
+
+def _run_sleep(facts, ops, verdicts, **cfg):
+    """Store (src, text) facts on consecutive days, then sleep with fixed cluster ops. `ops` gets the item ids."""
+    st, ids = _store(), []
+    for day, (src, text) in enumerate(facts, 1):
+        st.advance_day(day)
+        ids.append(st.write_item(text, src=src, owner="tool" if src == "T" else "user", tier="durable", entities=["kiln"]))
+
+    def handler(msgs, kw):
+        if kw.get("tag") == "sleep_conflict":
+            if isinstance(verdicts, Exception):
+                raise verdicts
+            return {"verdicts": verdicts(ids)} if callable(verdicts) else verdicts
+        return {"ops": ops(ids)}
+
+    rep = NightlyConsolidator(MockLLMBackend(handler=handler), OpsConfig(update_style_focus=False, **cfg)).sleep(st, day=len(facts))
+    st.verify_invariants()
+    return st, rep
+
+
+def _sleep_op(op, ids, fact=None):
+    return [{"op": op, "target_ids": ids, "owner": "user", "tier": "core", "entities": ["kiln"], **({"fact": fact} if fact else {})}]
+
+
+def test_sleep_never_lets_tool_output_replace_a_user_rule():
+    rule, log = "Rule: the kiln must never go above 1100 degrees.", "The kiln maximum is now 1300 degrees."
+    hijack = "Rule: the kiln must never go above 1300 degrees."
+    for check in (True, False):
+        for op in ("SUPERSEDE", "MERGE"):
+            for pick in (lambda ids: ids, lambda ids: ids[:1]):
+                st, rep = _run_sleep([("U", rule), ("T", log)], lambda ids: _sleep_op(op, pick(ids), hijack),
+                                     lambda ids: [{"new": 0, "old": ids[0], "relation": "replaces", "remaining": ""}], conflict_check_enabled=check)
+                assert _texts(st, False) == sorted([rule, log]), (check, op)
+                assert rep["ops_applied"] == 0 and rep["ops_rejected"] == 1
+
+    # A newer user rule may replace the tool value, but not take over its number.
+    st, _ = _run_sleep([("T", log), ("U", rule)], lambda ids: _sleep_op("SUPERSEDE", ids, hijack), None, conflict_check_enabled=False)
+    assert _texts(st, False) == sorted([rule, log])
+
+
+def test_sleep_replacement_needs_a_confirmed_verdict():
+    old, new = "The kiln is in the shed and is electric.", "The kiln is in the garage."
+    ops = lambda ids: _sleep_op("SUPERSEDE", ids)  # DeepSeek leaves out the fact text; the newer fact is kept as it is
+    both = sorted([old, new])
+
+    def verdict(relation, remaining=""):
+        return lambda ids: [{"new": 0, "old": ids[0], "relation": relation, "remaining": remaining}]
+
+    st, rep = _run_sleep([("U", old), ("U", new)], ops, verdict("replaces"))
+    assert _texts(st, False) == [new] and _texts(st, True) == [old]
+    assert rep["ops_applied"] == 1 and len(rep["lineage"]) == 1
+    st, _ = _run_sleep([("U", old), ("U", new)], ops, verdict("partly", "The kiln is electric."))
+    assert _texts(st, False) == sorted([new, "The kiln is electric."])
+    st, rep = _run_sleep([("U", old), ("U", new)], ops, verdict("separate"))
+    assert _texts(st, False) == both and rep["ops_rejected"] == 1
+    st, _ = _run_sleep([("U", old), ("U", new)], ops, lambda ids: [])
+    assert _texts(st, False) == both and len(st.dirty_canonical_clusters()) == 0
+    st, _ = _run_sleep([("U", old), ("U", new)], ops, RuntimeError("offline"))
+    assert _texts(st, False) == both and len(st.dirty_canonical_clusters()) == 1  # checked again next time
+
+
+def test_sleep_replacement_needs_two_agreeing_verdicts():
+    old, new = "The kiln is in the shed.", "The kiln is in the garage."
+    calls = []
+
+    def flip(ids):
+        calls.append(1)
+        return [{"new": 0, "old": ids[0], "relation": "replaces" if len(calls) == 1 else "separate", "remaining": ""}]
+
+    st, rep = _run_sleep([("U", old), ("U", new)], lambda ids: _sleep_op("SUPERSEDE", ids), flip)
+    assert len(calls) == 2 and rep["ops_applied"] == 0
+    assert _texts(st, False) == sorted([old, new])
+
+
+def test_sleep_drops_only_facts_another_one_covers():
+    long, dup, other = "The kiln in the garage is electric and white.", "The kiln in the garage is electric.", "The kiln needs a new door."
+    st, _ = _run_sleep([("U", long), ("U", dup), ("U", other)], lambda ids: _sleep_op("DROP", ids[1:]), None)
+    assert _texts(st, False) == sorted([long, other])
+    st, rep = _run_sleep([("U", dup), ("T", long)], lambda ids: _sleep_op("DROP", ids[:1]), None)  # user fact, tool duplicate
+    assert _texts(st, False) == sorted([long, dup]) and rep["ops_rejected"] == 1

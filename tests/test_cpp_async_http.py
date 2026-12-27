@@ -179,6 +179,14 @@ def test_chat_json_without_schema_asks_for_json_in_the_prompt(mode, response_for
         assert body["messages"][0]["content"] == "Extract facts."
         assert body["messages"][-1]["content"].startswith("build ok")
         assert "json" in body["messages"][-1]["content"].lower()
+
+        from memkernel.ops import SLEEP_SCHEMA
+
+        client.chat_json([{"role": "user", "content": "build ok"}], "s", SLEEP_SCHEMA)
+        content = received[-1]["messages"][-1]["content"]
+        shape = json.loads(content[content.index("{"):])
+        assert list(shape["ops"][0]) == SLEEP_SCHEMA["properties"]["ops"]["items"]["required"]  # decision first, text last
+        assert shape["ops"][0]["op"] == "SUPERSEDE|MERGE|DROP" and shape["ops"][0]["target_ids"] == [0]
     finally:
         srv.shutdown()
         srv.server_close()

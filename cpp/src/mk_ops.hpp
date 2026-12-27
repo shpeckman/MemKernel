@@ -35,7 +35,7 @@ struct OpsConfig {
     bool residual_audit_enabled = true;
     double residual_cov_threshold = 0.65;
     double residual_uncovered_ratio = 0.55;
-    bool conflict_check_enabled = true;    // ask the LLM whether new facts make similar stored facts outdated
+    bool conflict_check_enabled = true;    // ask the LLM to confirm replacements and find stored facts that are outdated
     int32_t conflict_max_candidates = 4;   // stored facts compared with each new fact
     double conflict_min_sim = 0.5;         // embedding similarity needed when the two facts share no entity
     std::string model;  // optional override model (empty -> LLMClient default)
@@ -74,6 +74,7 @@ struct MicroBatchResult {
     int32_t audit_ops_added = 0;
     int32_t targets_unresolved = 0;   // SUPERSEDE/MERGE ops that named no usable item and became ADD
     int32_t conflicts_resolved = 0;   // stored facts retired or trimmed by the conflict check
+    int32_t replacements_refused = 0; // SUPERSEDE targets the conflict check kept, because both facts hold
     bool parse_ok = true;
 };
 
@@ -122,22 +123,6 @@ public:
     );
 
 private:
-    // A fact this batch wrote. named holds the stored facts the LLM meant to replace when that did not happen.
-    struct NewFact {
-        uint16_t iid;
-        size_t turn;
-        ItemSrc src;
-        std::string text;
-        std::vector<uint16_t> named;
-    };
-
-    void resolve_conflicts(
-        Store & store,
-        const std::vector<NewFact> & facts,
-        const std::string & session_id,
-        MicroBatchResult & res
-    );
-
     std::shared_ptr<LLMClient> llm_;
     OpsConfig cfg_;
     ToolChannelIngestor tool_ingestor_;

@@ -480,11 +480,16 @@ public:
         bool is_merge = false
     );
     // Moves an outdated item into history (or deletes it under memory pressure). Returns false when the item is gone or
-    // its text is no longer expected_text; throws SourceLockError when by_src may not override it.
-    bool retire_item(uint16_t item_id, const std::string & expected_text, ItemSrc by_src);
+    // its text is no longer expected_text; throws SourceLockError when by_src may not override it. The successor, if
+    // given, takes over the item's useful_hits.
+    bool retire_item(
+        uint16_t item_id, const std::string & expected_text, ItemSrc by_src, uint16_t successor = kNone16
+    );
     // Like retire_item(), but first stores new_text (the part that still holds) with the old item's source, owner, tier,
     // entities and date. Returns the new item id, or kNone16 when nothing changed.
     uint16_t revise_item(uint16_t item_id, const std::string & expected_text, const std::string & new_text, ItemSrc by_src);
+    // True when a fact from by_src may replace every one of the items. Items that are gone count as replaceable.
+    bool can_replace(const std::vector<uint16_t> & item_ids, ItemSrc by_src) const;
     bool delete_item(uint16_t item_id);
     uint16_t write_style_focus(const std::string & text);
     std::vector<uint16_t> write_tool_output(
