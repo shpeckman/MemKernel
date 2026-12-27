@@ -406,6 +406,7 @@ public:
     double pressure() const;
     std::string usage_json() const;
     std::map<std::string, int64_t> counters() const;
+    void count_event(const std::string & counter);  // adds one to a named counter
     int32_t cur_day() const;
     uint32_t tick() const;
     uint16_t style_item_id() const;

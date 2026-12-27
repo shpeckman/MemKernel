@@ -569,6 +569,7 @@ Store::Store(const StoreConfig & cfg, ModelProvider provider)
         {"writes", 0}, {"supersedes", 0}, {"merges", 0}, {"evictions", 0},
         {"tx_commits", 0}, {"tx_rollbacks", 0}, {"lock_blocks", 0}, {"compactions", 0},
         {"reads", 0}, {"zero_inject_reads", 0}, {"archived_history", 0},
+        {"targets_unresolved", 0}, {"conflicts_resolved", 0}, {"conflict_check_errors", 0},
     };
     check_inv_unlocked();
 }
@@ -949,6 +950,11 @@ std::string Store::usage_json() const {
 std::map<std::string, int64_t> Store::counters() const {
     std::lock_guard<std::mutex> cl(cnt_mu_);
     return counters_;
+}
+
+void Store::count_event(const std::string & counter) {
+    std::lock_guard<std::mutex> cl(cnt_mu_);
+    counters_[counter] += 1;
 }
 
 int32_t Store::cur_day() const { ReadGuard lk(*this); return cur_day_; }

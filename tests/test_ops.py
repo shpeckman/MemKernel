@@ -231,6 +231,7 @@ def test_conflict_check_never_loses_facts_on_bad_answers():
         res, _ = _run_batch(st, [_op("ADD", NEW)], verdicts, [NEW])
         assert res["n_ops"] == 1 and res["conflicts_resolved"] == 0, verdicts
         assert _texts(st, False) == sorted([NEW, OLD]), verdicts
+        assert st.stats_counters["conflict_check_errors"] == int(not isinstance(verdicts, list)), verdicts
 
 
 def test_conflict_check_never_offers_user_facts_to_assistant_claims():
@@ -254,6 +255,7 @@ def test_supersede_without_usable_target_is_counted_and_stored():
         st, _ = _store_with_old()
         res, _ = _run_batch(st, [_op("SUPERSEDE", NEW, targets)], [], [NEW])
         assert res["targets_unresolved"] == 1 and res["n_ops"] == 1
+        assert st.stats_counters["targets_unresolved"] == 1
         assert _texts(st, False) == sorted([NEW, OLD])
 
 
@@ -268,6 +270,20 @@ def test_rejected_update_stores_the_right_turn_and_retires_its_target():
     res, _ = _run_batch(st, [op], [{"new": 0, "old": old, "relation": "replaces", "remaining": ""}], turns)
     assert res["fabricated_rejected"] == 1 and res["conflicts_resolved"] == 1
     assert _texts(st, False) == [turns[0]]
+    kept = next(i for i in st.active_items() if not i["is_history"])
+    assert "DURABLE" in str(kept["tier"]).upper()  # still shown in the profile
+
+
+def test_two_rejected_updates_from_one_turn_retire_both_targets():
+    st = _store()
+    st.advance_day(1)
+    olds = [st.write_item(t, src="U", owner="user", tier="durable", entities=[e])
+            for t, e in (("User is vegetarian.", "diet"), ("User drinks coffee black.", "coffee"))]
+    ops = [_op("SUPERSEDE", "User eats meat since May 2026.", [olds[0]]), _op("SUPERSEDE", "User drinks oat milk coffee since May 2026.", [olds[1]])]
+    turn = "I eat meat again and take my coffee with oat milk."
+    res, _ = _run_batch(st, ops, [{"new": 0, "old": o, "relation": "replaces", "remaining": ""} for o in olds], [turn])
+    assert res["fabricated_rejected"] == 2 and res["conflicts_resolved"] == 2
+    assert _texts(st, False) == [turn]
 
 
 def test_sleep_keeps_unreviewed_clusters_flagged():

@@ -854,7 +854,7 @@ MicroBatchResult MicroBatchUpdater::process(
 
     // 3. Apply ops with provenance guard, U>T>A source lock, and same-batch slot-reuse protection
     std::unordered_set<uint16_t> consumed_ids;
-    std::unordered_set<size_t> raw_turns;  // turns already stored as raw text
+    std::unordered_map<size_t, size_t> raw_turns;  // turn already stored as raw text -> its entry in new_facts
     std::vector<NewFact> new_facts;
     for (const auto & op_d : (*obj)["ops"]) {
         if (!op_d.is_object()) continue;
@@ -899,6 +899,7 @@ MicroBatchResult MicroBatchUpdater::process(
         }
         if (replaces && target_ids.empty()) {
             res.targets_unresolved += 1;
+            store.count_event("targets_unresolved");
             op = "ADD";
         }
 
@@ -938,14 +939,20 @@ MicroBatchResult MicroBatchUpdater::process(
                 res.fabricated_rejected += 1;
                 if (cfg_.provenance_fallback_episodic && src == ItemSrc::U) {
                     std::string raw_u = clean_text(turns[t_indices[0]].user);
-                    if (!raw_u.empty() && raw_turns.insert(t_indices[0]).second) {
+                    const auto stored = raw_turns.find(t_indices[0]);
+                    if (stored != raw_turns.end()) {
+                        auto & named = new_facts[stored->second].named;
+                        named.insert(named.end(), target_ids.begin(), target_ids.end());
+                    } else if (!raw_u.empty()) {
                         store.advance_day(turns[t_indices[0]].day);
+                        // A replacement keeps its tier, so the current value stays in the profile.
                         uint16_t iid = store.write_item(
-                            utf8_slice_codepoints(raw_u, 300),
-                            ItemKind::EPISODIC, ItemSrc::U, owner, ItemTier::EVENT, ents
+                            utf8_slice_codepoints(raw_u, 300), ItemKind::EPISODIC, ItemSrc::U, owner,
+                            target_ids.empty() ? ItemTier::EVENT : tier, ents
                         );
                         if (iid != kNone16) {
                             for (size_t ti : t_indices) res.per_turn_ids[ti].push_back(iid);
+                            raw_turns[t_indices[0]] = new_facts.size();
                             new_facts.push_back({iid, t_indices[0], src, store.read_item_text(iid), target_ids});
                         }
                     }
@@ -1144,7 +1151,7 @@ MicroBatchResult MicroBatchUpdater::process(
         try {
             resolve_conflicts(store, new_facts, session_id, res);
         } catch (...) {
-            // Non-fatal: the new facts are already stored
+            store.count_event("conflict_check_errors");  // non-fatal: the new facts are already stored
         }
     }
     return res;
@@ -1216,7 +1223,10 @@ void MicroBatchUpdater::resolve_conflicts(
     co.session_id = session_id;
     co.tag = "micro_batch_conflict";
     auto [obj, _resp] = llm_->chat_json(msgs, "memkernel_conflicts", conflict_schema(), co);
-    if (!obj.has_value() || !obj->contains("verdicts") || !(*obj)["verdicts"].is_array()) return;
+    if (!obj.has_value() || !obj->contains("verdicts") || !(*obj)["verdicts"].is_array()) {
+        store.count_event("conflict_check_errors");
+        return;
+    }
 
     for (const auto & v : (*obj)["verdicts"]) {
         if (!v.is_object() || !v.contains("new") || !v.contains("old") || !v["new"].is_number_integer() || !v["old"].is_number_integer()) continue;
@@ -1231,14 +1241,18 @@ void MicroBatchUpdater::resolve_conflicts(
         const std::string relation = v.contains("relation") ? json_to_string_loose(v["relation"]) : "";
         try {
             if (relation == "replaces") {
-                if (store.retire_item(oid, old_text, f.src)) res.conflicts_resolved += 1;
+                if (!store.retire_item(oid, old_text, f.src)) continue;
             } else if (relation == "partly") {
                 const std::string rest = clean_text(v.contains("remaining") ? json_to_string_loose(v["remaining"]) : "");
                 // The rest must be a real reduction of the old fact and may not bring in anything new.
                 if (rest.empty() || norm_key(rest) == norm_key(old_text) || rest.size() > old_text.size() ||
                     !check_hard_literal_provenance(rest, {old_text}).first) continue;
-                if (store.revise_item(oid, old_text, rest, f.src) != kNone16) res.conflicts_resolved += 1;
+                if (store.revise_item(oid, old_text, rest, f.src) == kNone16) continue;
+            } else {
+                continue;
             }
+            res.conflicts_resolved += 1;
+            store.count_event("conflicts_resolved");
         } catch (const SourceLockError &) {
             res.lock_blocked += 1;
         }
