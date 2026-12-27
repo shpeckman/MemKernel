@@ -635,10 +635,11 @@ struct ConflictOutcome {
 };
 
 // Asks the LLM about all conflicts in one call and applies the verdicts. Changes no fact it got no usable answer for,
-// except claimed ones with trust_claims. Never throws on LLM errors.
+// except claimed ones with trust_claims. With confirm, a fact changes only when a second call agrees. Never throws on
+// LLM errors.
 ConflictOutcome settle_conflicts(
     LLMClient & llm, const OpsConfig & cfg, Store & store,
-    const std::vector<Conflict> & conflicts, const std::string & session_id, const std::string & tag
+    const std::vector<Conflict> & conflicts, const std::string & session_id, const std::string & tag, bool confirm
 ) {
     ConflictOutcome out;
     struct Verdict {
@@ -647,17 +648,18 @@ ConflictOutcome settle_conflicts(
         std::string relation;
         std::string rest;
     };
-    std::vector<Verdict> accepted;
-    std::set<std::pair<size_t, uint16_t>> judged;
+    using PairSet = std::set<std::pair<size_t, uint16_t>>;
 
-    // Asks about every pair, or only about the claimed ones that have no verdict yet. Returns false without a usable reply.
-    auto ask = [&](bool only_open_claims) {
+    // Asks about the pairs in only, or about all without it. Returns the valid verdicts, or nothing without a usable reply.
+    auto ask = [&](const PairSet * only) -> std::optional<std::vector<Verdict>> {
+        std::vector<Verdict> found;
+        PairSet seen;
         std::string msg;
         for (size_t n = 0; n < conflicts.size(); ++n) {
             const Conflict & c = conflicts[n];
             std::string lines;
             for (const auto & o : c.olds) {
-                if (only_open_claims && (!o.claimed || judged.count({n, o.iid}))) continue;
+                if (only && !only->count({n, o.iid})) continue;
                 lines += "  [old=" + std::to_string(o.iid) + "] (day=" + std::to_string(o.day) + ", src=" + src_name(o.src) +
                          (o.claimed ? ", claimed) " : ") ") + o.text + "\n";
             }
@@ -666,7 +668,7 @@ ConflictOutcome settle_conflicts(
             if (!c.said.empty() && c.said != c.text) msg += "  said: \"" + utf8_slice_codepoints(c.said, 240) + "\"\n";
             msg += lines;
         }
-        if (msg.empty()) return true;
+        if (msg.empty()) return found;
 
         json msgs = json::array({
             {{"role", "system"}, {"content", kConflictSys}},
@@ -682,9 +684,9 @@ ConflictOutcome settle_conflicts(
         try {
             obj = llm.chat_json(msgs, "memkernel_conflicts", conflict_schema(), co).first;
         } catch (...) {
-            return false;
+            return std::nullopt;
         }
-        if (!obj.has_value() || !obj->contains("verdicts") || !(*obj)["verdicts"].is_array()) return false;
+        if (!obj.has_value() || !obj->contains("verdicts") || !(*obj)["verdicts"].is_array()) return std::nullopt;
 
         for (const auto & v : (*obj)["verdicts"]) {
             if (!v.is_object() || !v.contains("new") || !v.contains("old") || !v["new"].is_number_integer() || !v["old"].is_number_integer()) continue;
@@ -693,7 +695,7 @@ ConflictOutcome settle_conflicts(
             if (n < 0 || static_cast<size_t>(n) >= conflicts.size()) continue;
             const auto & olds = conflicts[static_cast<size_t>(n)].olds;
             const auto old = std::find_if(olds.begin(), olds.end(), [&](const auto & o) { return o.iid == old_id; });
-            if (old == olds.end()) continue;
+            if (old == olds.end() || (only && !only->count({static_cast<size_t>(n), old->iid}))) continue;
 
             std::string relation = v.contains("relation") ? json_to_string_loose(v["relation"]) : "";
             std::string rest = clean_text(v.contains("remaining") ? json_to_string_loose(v["remaining"]) : "");
@@ -702,15 +704,38 @@ ConflictOutcome settle_conflicts(
                 rest.size() <= old->text.size() && is_covered(rest, old->text);
             if (relation == "replaces" && has_rest) relation = "partly";
             if (relation != "separate" && relation != "replaces" && !(relation == "partly" && has_rest)) continue;
-            if (judged.emplace(static_cast<size_t>(n), old->iid).second) {
-                accepted.push_back({static_cast<size_t>(n), &*old, std::move(relation), std::move(rest)});
+            if (seen.emplace(static_cast<size_t>(n), old->iid).second) {
+                found.push_back({static_cast<size_t>(n), &*old, std::move(relation), std::move(rest)});
             }
         }
-        return true;
+        return found;
     };
 
-    out.answered = ask(false);
-    if (out.answered) out.answered = ask(true);  // models sometimes skip a claimed pair
+    std::vector<Verdict> accepted;
+    PairSet judged;
+    auto take = [&](std::optional<std::vector<Verdict>> found) {
+        out.answered = out.answered && found.has_value();
+        if (!found) return;
+        for (auto & v : *found) {
+            if (judged.emplace(v.n, v.old->iid).second) accepted.push_back(std::move(v));
+        }
+    };
+    if (confirm) {
+        PairSet changes;
+        const auto first = ask(nullptr);
+        out.answered = first.has_value();
+        if (first) {
+            for (const auto & v : *first) if (v.relation != "separate") changes.emplace(v.n, v.old->iid);
+        }
+        if (!changes.empty()) take(ask(&changes));
+    } else {
+        take(ask(nullptr));
+        PairSet skipped;  // models sometimes leave out a claimed pair
+        for (size_t n = 0; n < conflicts.size(); ++n) {
+            for (const auto & o : conflicts[n].olds) if (o.claimed && !judged.count({n, o.iid})) skipped.emplace(n, o.iid);
+        }
+        if (out.answered && !skipped.empty()) take(ask(&skipped));
+    }
     if (!out.answered) store.count_event("conflict_check_errors");
 
     // A claim without a usable verdict stands when the caller trusts it.
@@ -1372,7 +1397,7 @@ MicroBatchResult MicroBatchUpdater::process(
     // 5. Conflict check: the extractor may replace a fact that still holds, or ADD a new value next to the old one
     if (cfg_.conflict_check_enabled && llm_ && !new_facts.empty()) {
         const auto outcome = settle_conflicts(
-            *llm_, cfg_, store, find_conflicts(store, cfg_, new_facts, turns), session_id, "micro_batch_conflict"
+            *llm_, cfg_, store, find_conflicts(store, cfg_, new_facts, turns), session_id, "micro_batch_conflict", false
         );
         res.conflicts_resolved = static_cast<int32_t>(outcome.resolved.size());
         res.replacements_refused = outcome.refused;
@@ -1526,7 +1551,8 @@ SleepResult NightlyConsolidator::sleep(
                             Conflict c{newest, top, by_id[newest].text, "", {}, false};
                             for (uint16_t tid : tids) {
                                 if (tid == newest || !claimed_pairs.emplace(newest, tid).second) continue;
-                                c.olds.push_back({tid, by_id[tid].day, by_id[tid].src, by_id[tid].text, true});
+                                // Not marked as claimed: the mark pushes the LLM towards replacing, and here silence keeps both.
+                                c.olds.push_back({tid, by_id[tid].day, by_id[tid].src, by_id[tid].text, false});
                             }
                             if (!c.olds.empty()) claims.push_back(std::move(c));
                             claim_clusters.insert(cid);
@@ -1652,7 +1678,7 @@ SleepResult NightlyConsolidator::sleep(
     if (!claims.empty()) {
         size_t n_claims = 0;
         for (const auto & c : claims) n_claims += c.olds.size();
-        const auto outcome = settle_conflicts(*llm_, cfg_, store, claims, session_id, "sleep_conflict");
+        const auto outcome = settle_conflicts(*llm_, cfg_, store, claims, session_id, "sleep_conflict", true);
         if (!outcome.answered) unreviewed.insert(claim_clusters.begin(), claim_clusters.end());
         for (const auto & [new_id, old_id] : outcome.resolved) res.lineage.emplace_back(new_id, std::vector<uint16_t>{old_id});
         res.ops_applied += static_cast<int32_t>(outcome.resolved.size());

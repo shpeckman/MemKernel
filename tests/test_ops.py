@@ -434,6 +434,19 @@ def test_sleep_replacement_needs_a_confirmed_verdict():
     assert _texts(st, False) == both and len(st.dirty_canonical_clusters()) == 1  # checked again next time
 
 
+def test_sleep_replacement_needs_two_agreeing_verdicts():
+    old, new = "The kiln is in the shed.", "The kiln is in the garage."
+    calls = []
+
+    def flip(ids):
+        calls.append(1)
+        return [{"new": 0, "old": ids[0], "relation": "replaces" if len(calls) == 1 else "separate", "remaining": ""}]
+
+    st, rep = _run_sleep([("U", old), ("U", new)], lambda ids: _sleep_op("SUPERSEDE", ids), flip)
+    assert len(calls) == 2 and rep["ops_applied"] == 0
+    assert _texts(st, False) == sorted([old, new])
+
+
 def test_sleep_drops_only_facts_another_one_covers():
     long, dup, other = "The kiln in the garage is electric and white.", "The kiln in the garage is electric.", "The kiln needs a new door."
     st, _ = _run_sleep([("U", long), ("U", dup), ("U", other)], lambda ids: _sleep_op("DROP", ids[1:]), None)
