@@ -389,6 +389,12 @@ int main(void) {
     mk_ops_config_t ocfg = mk_ops_config_default();
     mk_session_config_t scfg = mk_session_config_default();
     CHECK(scfg.reply_reasoning_effort == NULL);
+    /* The C defaults are written separately from the C++ and Python ones: keep them equal. */
+    CHECK(ocfg.evict_chunk == 6);
+    CHECK(ocfg.extract_max_tokens == 2048);
+    CHECK(scfg.window_k == 4);
+    CHECK(scfg.profile_max_user == 48);
+    CHECK(scfg.max_recalled_items == 12);
     scfg.auto_sleep_enabled = false;
 
     mk_session_t * sess = NULL;

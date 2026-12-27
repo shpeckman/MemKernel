@@ -212,7 +212,7 @@ pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memker
 # macOS 14+ on Apple silicon:
 pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memkernel-1.2.1-cp312-cp312-macosx_14_0_arm64.whl
 
-# Verify install immediately (pure-CPU self-test & elegance audit):
+# Verify install immediately (pure-CPU self-test & code-limit check):
 memkernel layout --kb 32 128 512 1024
 memkernel audit
 ```

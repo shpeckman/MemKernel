@@ -199,7 +199,8 @@ def truncate_bytes_utf8(text: str, max_bytes: int) -> str:
 
 
 # ---------------------------------------------------------------- Static AST Elegance Audit
-ELEGANCE_RE_FILES = ("common.py", "store.py", "ops.py", "session.py")
+ELEGANCE_CORE_FILES = ("common.py", "store.py", "ops.py", "session.py")  # must exist
+ELEGANCE_NO_RE_FILES = ("store.py", "ops.py", "session.py")
 ELEGANCE_LINE_FILES = ("common.py", "ops.py", "session.py")
 FORBIDDEN_HINT_SYMBOLS = (
     "NO_RECALL_HINT", "TELL_HINT", "ASK_SELF_HINT", "AI_CALL_HINT", "ECHO_HINT",
@@ -209,11 +210,23 @@ FORBIDDEN_HINT_SYMBOLS = (
 
 
 def _count_re_calls_ast(tree: ast.AST) -> list[dict]:
+    """Return every call into the `re` module, including calls through import aliases."""
+    modules: set[str] = set()
+    names: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(a.asname or a.name for a in node.names if a.name == "re")
+        elif isinstance(node, ast.ImportFrom) and node.module == "re" and not node.level:
+            names.update({a.asname or a.name: a.name for a in node.names})
     hits = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if isinstance(node.func.value, ast.Name) and node.func.value.id == "re":
-                hits.append({"func": f"re.{node.func.attr}", "lineno": node.lineno})
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in modules:
+            hits.append({"func": f"re.{f.attr}", "lineno": node.lineno})
+        elif isinstance(f, ast.Name) and f.id in names:
+            hits.append({"func": f"re.{names[f.id]}", "lineno": node.lineno})
     return hits
 
 
@@ -234,23 +247,30 @@ def audit_elegance(
     max_re_calls: int = 15,
     max_core_lines: int = 2500,
 ) -> dict:
-    """Verify architectural elegance red lines via AST: re.* <= 15, core 3 files <= 2500 lines, 0 dynamic hint symbols."""
+    """Check the code limits of every Python file in the package. This is not a security or quality review.
+
+    Limits: at most `max_re_calls` calls into `re` in total and none in store.py, ops.py and session.py;
+    at most `max_core_lines` lines in common.py, ops.py and session.py together; no per-turn hint symbols;
+    no missing core file.
+    """
     pkg_root = Path(root) if root is not None else Path(__file__).resolve().parent
     per_file: dict[str, dict] = {}
     total_re = 0
     core_lines = 0
     violations: list[str] = []
 
-    for fname in ELEGANCE_RE_FILES:
-        p = pkg_root / fname
-        if not p.exists():
-            per_file[fname] = {"exists": False, "lines": 0, "re_calls": 0, "forbidden_symbols": []}
-            continue
+    found = {p.relative_to(pkg_root).as_posix(): p for p in sorted(pkg_root.rglob("*.py"))}
+    for fname in ELEGANCE_CORE_FILES:
+        if fname not in found:
+            per_file[fname] = {"exists": False, "lines": 0, "re_calls": 0, "re_details": [], "forbidden_symbols": []}
+            violations.append(f"core file {fname} is missing")
+
+    for fname, p in found.items():
         src = p.read_text(encoding="utf-8")
         lines = len(src.splitlines())
         tree = ast.parse(src, filename=fname)
         re_hits = _count_re_calls_ast(tree)
-        forb = [] if fname == "common.py" else _find_forbidden_symbols(tree)
+        forb = [] if fname == "common.py" else _find_forbidden_symbols(tree)  # common.py defines the list
         per_file[fname] = {
             "exists": True,
             "lines": lines,
@@ -261,6 +281,8 @@ def audit_elegance(
         total_re += len(re_hits)
         if fname in ELEGANCE_LINE_FILES:
             core_lines += lines
+        if re_hits and fname in ELEGANCE_NO_RE_FILES:
+            violations.append(f"{fname} must not call re.*, found at lines {[h['lineno'] for h in re_hits]}")
         if forb:
             violations.append(f"{fname} contains forbidden dynamic hint symbols: {forb}")
 

@@ -1,10 +1,17 @@
 """Tests for MemKernelSession: 4 arms, prompt knobs, auto-sleep, Manager+Subagent handoff, and tools passthrough."""
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
+
 from memkernel.config import MemKernelConfig, OpsConfig, SessionConfig, StoreConfig
 from memkernel.embed import CharTokenizer, HashEmbedder, LexReranker
 from memkernel.llm import MockLLMBackend
 from memkernel.session import ARMS, MemKernelSession
+
+
+CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 
 
 def _make_session(arm: str = "memkernel", *, handler=None, **sess_kw) -> tuple[MemKernelSession, MockLLMBackend]:
@@ -128,6 +135,24 @@ def test_configurable_persona_prompt_and_file(tmp_path):
     sess.cfg.persona_prompt_file = str(pf)
     sess.chat("Hello again")
     assert "Nova" in llm.calls[-1]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("path", sorted(CONFIGS.glob("*.json")), ids=lambda p: p.stem)
+def test_every_shipped_config_sends_its_persona_and_an_old_core_fact(path: Path):
+    shipped = MemKernelConfig.from_file(path).session
+    sess, llm = _make_session(
+        persona_prompt=shipped.persona_prompt, profile_max_user=shipped.profile_max_user,
+        reply_max_tokens=shipped.reply_max_tokens, auto_sleep_enabled=False,
+    )
+    sess.store.write_item("User is allergic to peanuts.", src="U", owner="user", tier="core", entities=["allergy"])
+    for i in range(shipped.profile_max_user - 1):
+        sess.store.write_item(f"User owns book number {i}.", src="U", owner="user", tier="core", entities=[f"book{i}"])
+    sess.chat("Is pad thai a good lunch for me?")
+    call = [c for c in llm.calls if c.get("tag") == "chat"][-1]
+    system = call["messages"][0]["content"]
+    assert system.startswith(shipped.persona_prompt)
+    assert "allergic to peanuts" in system
+    assert call["max_tokens"] == shipped.reply_max_tokens
 
 
 def test_advance_day_defers_sleep_to_save_calls():
