@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.4.0 — 2026-12-28
+
+### Added
+
+- docs: answer from Markdown docs
+- docs: check docs against the code and answer from their facts
+- docs: put small docs into the cached prompt prefix
+
+### Fixed
+
+- docs: keep ignored files out and stop hangs on some texts
+
 ## v1.3.1 — 2026-12-28
 
 ### Fixed
