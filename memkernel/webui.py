@@ -19,6 +19,7 @@ from typing import Any, Optional
 
 from . import common as C
 from .config import MemKernelConfig, SessionConfig, StoreConfig
+from .docs import DocIndex
 from .embed import build_retrieval_stack
 from .llm import build_llm_client
 from .session import MemKernelSession
@@ -42,6 +43,8 @@ class WebUIApp:
         self.tok, self.emb, self.rr = build_retrieval_stack(
             self.config.retrieval, gpu_lock=self.gpu_lock, lazy=lazy_retrieval
         )
+        # Built once: Reset and capacity changes keep the docs.
+        self.docs = DocIndex(self.tok, self.emb, self.rr, self.config.docs, self.config.store) if self.config.docs.roots else None
         self.elegance = C.audit_elegance()
         self.history: list[dict[str, Any]] = []
         self.last_trace: dict[str, Any] = {}
@@ -68,6 +71,7 @@ class WebUIApp:
             store_cfg=copy.deepcopy(self.config.store),
             ops_cfg=copy.deepcopy(self.config.ops),
             session_id="memkernel-webui",
+            docs=self.docs,
         )
         nomem_cfg = SessionConfig(
             arm="nomem",
@@ -195,6 +199,7 @@ class WebUIApp:
                 "reply": r_mk.reply,
                 "model": r_mk.model,
                 "recalled": r_mk.recalled,
+                "docs": r_mk.trace.get("docs"),
                 "prompt_tokens": r_mk.prompt_tokens,
                 "completion_tokens": r_mk.completion_tokens,
                 "cached_tokens": r_mk.cached_tokens,
@@ -242,6 +247,7 @@ class WebUIApp:
                 "auto_sleep_min_turns": self.mk_sess.cfg.auto_sleep_min_turns,
                 "auto_sleep_pressure": self.mk_sess.cfg.auto_sleep_pressure,
                 "session": self.mk_sess.inspect_state(),
+                "docs": self.docs.summary() if self.docs is not None else None,
                 "last_trace": self.last_trace,
                 "last_sleep": self.last_sleep,
                 "history": self.history[-30:],
@@ -340,6 +346,7 @@ HTML_PAGE = r"""<!doctype html>
   <div class="card"><h3>Fixed-Byte 5-Zone Layout <span id="dayLbl">Day 1</span></h3><div id="byteBox"></div></div>
   <div class="card"><h3>3-Section &lt;profile&gt; (Pure CPU)</h3><div id="profBox"></div></div>
   <div class="card"><h3>0-Decode Reranker Gate Trace</h3><div id="traceBox"></div></div>
+  <div class="card" id="docsCard" hidden><h3>Docs <span id="docsCnt"></span></h3><div id="docsBox"></div></div>
   <div class="card"><h3>Active Memory Items <span id="itemCnt">0</span></h3><div id="itemsBox"></div></div>
 </div>
 <script>
@@ -381,12 +388,22 @@ function renderState(st){
     `<div style="font-size:11px;color:#94a3b8;margin-bottom:6px;">kept ${tr.n_kept}/${tr.n_candidates} · tau=${tr.tau_rel} · tok=${tr.used_tokens}</div>` +
     tr.candidates.slice(0,10).map(c=>`<div class="item src-${c.src}"><span class="pill">rr=${c.rerank}</span><span class="pill">${c.src}/${c.tier}</span>${esc(c.text)}</div>`).join("")
   ) : `<pre>(no retrieval trace yet)</pre>`;
+  const docs = st.docs;
+  $("docsCard").hidden = !docs;
+  if (docs) {
+    const got = (tr.docs || {}).loaded || [];
+    $("docsCnt").textContent = `${docs.files.length} files · ${docs.n_lines} lines`;
+    $("docsBox").innerHTML =
+      `<div style="font-size:11px;color:#94a3b8;margin-bottom:6px;">loaded for the last answer: ${(tr.docs||{}).n_tokens||0} tokens</div>` +
+      got.map(d=>`<div class="item">${esc(d.file)}${d.heading ? " # " + esc(d.heading) : ""}${d.cut ? ' <span class="pill">cut</span>' : ""}</div>`).join("") +
+      (docs.skipped.length ? `<details style="font-size:11px;color:#94a3b8;"><summary>${docs.skipped.length} files not indexed</summary>${docs.skipped.map(x=>`<div>${esc(x)}</div>`).join("")}</details>` : "");
+  }
   const items = s.active_items || [];
   $("itemCnt").textContent = items.length;
   $("itemsBox").innerHTML = items.slice(0, 60).map(it=>`<div class="item src-${it.src}"><span class="pill">#${it.item_id}</span><span class="pill">${it.src}/${it.owner}/${it.tier}</span><span class="pill">d${it.day}</span>${esc(it.text)}</div>`).join("");
   $("chatlog").innerHTML = (st.history||[]).map(h=>`
     <div class="turn">
-      <div class="meta"><span>Day ${h.day} · ${esc(h.model)}</span><span>ptok=${h.prompt_tokens} ctok=${h.completion_tokens}</span><span>${h.latency_ms}ms</span><span>recalled=${(h.recalled||[]).length}</span></div>
+      <div class="meta"><span>Day ${h.day} · ${esc(h.model)}</span><span>ptok=${h.prompt_tokens} ctok=${h.completion_tokens}</span><span>${h.latency_ms}ms</span><span>recalled=${(h.recalled||[]).length}</span>${h.docs ? `<span>docs=${h.docs.loaded.length}</span>` : ""}</div>
       <div class="u-msg"><strong>User:</strong> ${esc(h.user)}</div>
       ${h.tool ? `<div class="t-msg">[T] ${esc(h.tool)}</div>` : ""}
       <div class="a-msg"><strong>MemKernel:</strong> ${esc(h.reply)}</div>
@@ -503,6 +520,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     ap.add_argument("--model", default=None, help="Override LLM model")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8847)
+    ap.add_argument("--docs", nargs="+", metavar="DIR", default=None, help="Answer from the Markdown docs in these folders too")
     args = ap.parse_args(argv)
 
     if args.config:
@@ -515,6 +533,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     if args.model:
         cfg.llm.model = args.model
         cfg.session.model = args.model
+
+    if args.docs:
+        cfg.docs.roots = args.docs
 
     app = WebUIApp(cfg, lazy_retrieval=(cfg.llm.provider == "mock"))
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(app))

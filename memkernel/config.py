@@ -215,6 +215,19 @@ class SessionConfig:
 
 
 @dataclass
+class DocsConfig:
+    """Folders of Markdown docs whose matching sections are loaded into the prompt. Off without folders."""
+
+    roots: list[str] = field(default_factory=list)
+    max_sections: int = 3
+    token_budget: int = 2000
+
+    def __post_init__(self) -> None:
+        if self.max_sections < 1 or self.token_budget < 1:
+            raise ValueError("docs.max_sections and docs.token_budget must be at least 1")
+
+
+@dataclass
 class MemKernelConfig:
     """Top-level MemKernel configuration container."""
 
@@ -223,6 +236,7 @@ class MemKernelConfig:
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
     ops: OpsConfig = field(default_factory=OpsConfig)
     session: SessionConfig = field(default_factory=SessionConfig)
+    docs: DocsConfig = field(default_factory=DocsConfig)
 
     def __post_init__(self) -> None:
         if self.session.max_recalled_items > self.store.k_cand:
@@ -259,6 +273,7 @@ class MemKernelConfig:
             retrieval=RetrievalConfig(**dict(data.get("retrieval") or {})),
             ops=OpsConfig(**dict(data.get("ops") or {})),
             session=SessionConfig(**dict(data.get("session") or {})),
+            docs=DocsConfig(**dict(data.get("docs") or {})),
         )
 
     @classmethod

@@ -21,6 +21,7 @@ from . import common as C
 from . import ops as O
 from . import store as S
 from .config import DEFAULT_PERSONA_PROMPT, MemKernelConfig, OpsConfig, SessionConfig, StoreConfig
+from .docs import DOCS_SYS, DocIndex, DocsRead
 from .embed import build_retrieval_stack, quantize_int8, unit_rows_int8
 from .llm import build_llm_client
 
@@ -165,11 +166,13 @@ class MemKernelSession:
         store_cfg: Optional[StoreConfig] = None,
         ops_cfg: Optional[OpsConfig] = None,
         session_id: str = "memkernel-session",
+        docs: Optional[DocIndex] = None,
     ):
         self.llm = llm
         self.tok = tokenizer
         self.emb = embedder
         self.rr = reranker
+        self.docs = docs
         self.cfg = session_cfg or SessionConfig()
         if self.cfg.arm not in ARMS:
             raise ValueError(f"unknown arm {self.cfg.arm!r}, expected one of {ARMS}")
@@ -252,6 +255,7 @@ class MemKernelSession:
             store_cfg=config.store,
             ops_cfg=config.ops,
             session_id=session_id,
+            docs=DocIndex(tok, emb, rr, config.docs, config.store) if config.docs.roots else None,
         )
 
     # ---------------------------------------------------------------- Prompt assembly
@@ -274,9 +278,10 @@ class MemKernelSession:
         return str(_N.format_profile_block(prof))
 
     def _build_system_prompt(self) -> str:
+        caller = [str(self.cfg.caller_system or "").strip(), DOCS_SYS if self.docs is not None else ""]
         return str(_N.build_system_prompt(
             self._resolve_persona_prompt(),
-            str(self.cfg.caller_system or ""),
+            "\n\n".join(c for c in caller if c),
             self._format_profile_block(),
         ))
 
@@ -306,6 +311,7 @@ class MemKernelSession:
         tool: str = "",
         recalled_hits: Sequence[dict[str, Any]] = (),
         include_window: bool = True,
+        docs_block: str = "",
     ) -> list[dict[str, Any]]:
         msgs: list[dict[str, Any]] = [{"role": "system", "content": self._build_system_prompt()}]
         if self.cfg.arm == "full_context":
@@ -322,7 +328,7 @@ class MemKernelSession:
             if t.assistant:
                 msgs.append({"role": "assistant", "content": t.assistant})
 
-        rec_block = self._format_recalled_block(recalled_hits)
+        rec_block = "\n\n".join(b for b in (docs_block, self._format_recalled_block(recalled_hits)) if b)
         msgs.append({"role": "user", "content": self._format_turn_user_content(user, tool=tool, recalled_block=rec_block)})
         return msgs
 
@@ -624,6 +630,14 @@ class MemKernelSession:
             return recs, {"arm": "lru_rag", "n_kept": len(recs), "used_bytes": self.lru.used_bytes, "cache_hit": False}
         return [], {"arm": self.cfg.arm, "n_kept": 0, "cache_hit": False}
 
+    def _read_docs(self, query: str, trace: dict[str, Any]) -> str:
+        """Return the `<docs>` block for `query` and note in `trace` what was loaded."""
+        if self.docs is None:
+            return ""
+        got: DocsRead = self.docs.read(query)
+        trace["docs"] = got.trace()
+        return got.block
+
     def chat_stream(
         self,
         user: str,
@@ -640,8 +654,9 @@ class MemKernelSession:
         """Streaming convenience generator: recall -> yield reply tokens -> non-blocking ingest_turn."""
         if day is not None and int(day) > self.cur_day:
             self.end_day(int(day))
-        recs, _ = self._retrieve(user, record_hits=record_hits)
-        msgs = self._build_messages(user, tool=tool, recalled_hits=recs, include_window=True)
+        recs, trace = self._retrieve(user, record_hits=record_hits)
+        msgs = self._build_messages(user, tool=tool, recalled_hits=recs, include_window=True,
+                                    docs_block=self._read_docs(user, trace))
         eff = reasoning_effort if reasoning_effort is not None else self.cfg.reply_reasoning_effort
         eff_kw: dict[str, Any] = {"reasoning_effort": eff} if eff is not None else {}
         q: queue.Queue[Optional[str]] = queue.Queue()
@@ -713,7 +728,8 @@ class MemKernelSession:
             self.end_day(int(day))
 
         recs, trace = self._retrieve(user, record_hits=record_hits)
-        msgs = self._build_messages(user, tool=tool, recalled_hits=recs, include_window=True)
+        msgs = self._build_messages(user, tool=tool, recalled_hits=recs, include_window=True,
+                                    docs_block=self._read_docs(user, trace))
         eff = reasoning_effort if reasoning_effort is not None else self.cfg.reply_reasoning_effort
         eff_kw: dict[str, Any] = {"reasoning_effort": eff} if eff is not None else {}
         if on_delta is not None and hasattr(self.llm, "chat_stream") and tools is None:
@@ -773,7 +789,8 @@ class MemKernelSession:
     ) -> ChatTurnResult:
         """Answer an evaluation probe without mutating memory or hit statistics."""
         recs, trace = self._retrieve(query, record_hits=False)
-        msgs = self._build_messages(query, recalled_hits=recs, include_window=False)
+        msgs = self._build_messages(query, recalled_hits=recs, include_window=False,
+                                    docs_block=self._read_docs(query, trace))
         eff = reasoning_effort if reasoning_effort is not None else self.cfg.reply_reasoning_effort
         eff_kw: dict[str, Any] = {"reasoning_effort": eff} if eff is not None else {}
         resp = self.llm.chat(

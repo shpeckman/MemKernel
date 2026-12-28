@@ -421,6 +421,27 @@ python scripts/bench_realtime.py --precision q8_0 --device gpu
 python scripts/bench_inference.py
 ```
 
+#### Answer from your Markdown docs
+
+```bash
+memkernel ui --config configs/default_128kb.json --docs ~/projects/app/guides ~/notes
+```
+
+`--docs` (also for `memkernel chat`, or `"docs": {"roots": [...]}` in the config) indexes every `.md` file that starts with a title and a description:
+
+```markdown
+---
+title: Clipboard
+description: Copy and paste text and images.
+tags: [clipboard, osc-52]
+---
+```
+
+- One index line per file, `<hash> <file> [tag tag] <description>`, and one per `## heading`. The best 3 matches are read from the files and added to that question only, up to 2,000 tokens (`docs.max_sections`, `docs.token_budget`). These excerpts are sent to your LLM provider.
+- Search sees only the description, tags and headings, so name there what people will ask for.
+- The index has its own memory next to the chat memory's fixed budget. Changed files are noticed at the next question; git-ignored files are left out.
+- Not covered: other formats such as `.rst`, `memkernel serve`, and the C/C++ API.
+
 ---
 
 ## Benchmarks & Documentation
