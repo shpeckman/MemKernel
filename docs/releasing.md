@@ -72,6 +72,19 @@ CI has no GGUF models and no real GPU, so the tests that load models skip themse
 
 The Linux x86_64 build also asks DeepSeek six questions and checks the replies, if the repository has a `DEEPSEEK_API_KEY` secret (`gh secret set DEEPSEEK_API_KEY`). Pull requests and tags skip this check.
 
+### A runner on your own computer
+
+`ci/packager.yml` holds workflows for [Packager](https://github.com/shpeckman/Packager), which can test each new commit on `main` on a Linux machine with your GPU and downloaded models:
+
+```bash
+packager runner install test --config ci/packager.yml --branch main \
+  --input python=/path/to/venv/bin/python \
+  --input llama=/path/to/llama.cpp \
+  --input llama-build=/path/to/llama.cpp/build-memkernel
+```
+
+The Python environment needs `numpy nanobind ninja pytest pyyaml`. The workflow `full` runs the same tests and then the DeepSeek check, with a key that stays on your computer (`packager secret set DEEPSEEK_API_KEY`). The steps run with your permissions, so watch only branches that people you trust can push to.
+
 The macOS binaries are built for macOS 14 (`MACOSX_DEPLOYMENT_TARGET` in the workflow) and carry an ad-hoc signature. They are not notarized.
 
 ## The DeepSeek Harness plugin

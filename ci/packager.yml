@@ -1,0 +1,50 @@
+# Workflows for a runner on your own computer, with its GPU and local models. See docs/releasing.md.
+# Not a package manifest: releases are built by scripts/package_release.py.
+name: memkernel-ci
+version: 1.0.0
+formats: [tar.gz]
+files: [LICENSE]
+workflows:
+  test:
+    description: Build MemKernel and run its tests
+    inputs:
+      python: { description: "Python with numpy, nanobind, ninja, pytest and pyyaml" }
+      llama: { description: Checkout of the llama.cpp fork }
+      llama-build: { description: Folder whose bin holds the llama.cpp libraries }
+    steps:
+      - name: Configure
+        run:
+          - sh
+          - -c
+          - >-
+            exec cmake -S cpp -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_MAKE_PROGRAM="$(dirname "$1")/ninja" -DPython_EXECUTABLE="$1"
+            -DLLAMA_CPP_DIR="$2" -DLLAMA_CPP_BUILD_DIR="$3"
+          - sh
+          - "{input.python}"
+          - "{input.llama}"
+          - "{input.llama-build}"
+        timeout: 300
+      - name: Build
+        run: [nice, cmake, --build, build/linux]
+        timeout: 1200
+      - name: Test the C API
+        run: [build/linux/test_capi]
+        timeout: 300
+      - name: Test Python
+        run: ["{input.python}", -m, pytest, -rs]
+        timeout: 1200
+
+  # Asks DeepSeek six questions with your own key: packager secret set DEEPSEEK_API_KEY
+  full:
+    description: The tests, then real replies from DeepSeek
+    needs: [test]
+    inputs:
+      python: { description: "Python with numpy, nanobind, ninja, pytest and pyyaml" }
+    secrets: [DEEPSEEK_API_KEY]
+    env:
+      MEMKERNEL_LIVE_TESTS: "1"
+    steps:
+      - name: Check real replies
+        run: ["{input.python}", -m, pytest, -rs, tests/test_live_replies.py]
+        timeout: 300
