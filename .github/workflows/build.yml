@@ -142,6 +142,20 @@ jobs:
       - name: Run pytest
         run: python -m pytest -rs
 
+      # Asks DeepSeek six questions, so it needs a DEEPSEEK_API_KEY repository secret and is skipped without one.
+      # Not for pull requests, whose code must not see the key, nor for tags: an API outage must not block a release.
+      - name: Check real replies
+        if: matrix.os == 'ubuntu-24.04' && github.event_name != 'pull_request' && github.ref_type != 'tag'
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          MEMKERNEL_LIVE_TESTS: "1"
+        run: |
+          if [ -z "$DEEPSEEK_API_KEY" ]; then
+            echo "::notice::Real replies not checked: this repository has no DEEPSEEK_API_KEY secret."
+            exit 0
+          fi
+          python -m pytest -rs tests/test_live_replies.py
+
       - name: Show the Metal device (information only)
         if: runner.os == 'macOS'
         continue-on-error: true
