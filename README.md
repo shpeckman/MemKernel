@@ -196,10 +196,10 @@ Inspect exact 5-zone allocations for any capacity tier with `memkernel layout`:
 
 ### 0. Fast Deploy from GitHub Releases (`v1.3.0` — Zero Compiler Required)
 
-**Windows. Linux. macOS. One wheel. No compiler.** Prebuilt binaries for **Windows x64** and **Linux x86_64** (zero-CUDA universal **CPU AVX2**), **Linux ARM64** (**CPU**) and **macOS arm64** (**Metal**) are attached to the [`v1.3.0` Release](https://github.com/shpeckman/MemKernel/releases/tag/v1.3.0):
+**Windows. Linux. One wheel. No compiler.** Prebuilt binaries for **Windows x64** and **Linux x86_64** (zero-CUDA universal **CPU AVX2**) and **Linux ARM64** (**CPU**) are attached to the [`v1.3.0` Release](https://github.com/shpeckman/MemKernel/releases/tag/v1.3.0):
 
 ```bash
-# Python 3.12 self-contained wheels: CPU on Windows and Linux (AVX2 on x86-64), Metal on macOS (zero CUDA / zero Visual Studio / zero LD_LIBRARY_PATH)
+# Python 3.12 self-contained wheels: CPU (AVX2 on x86-64) (zero CUDA / zero Visual Studio / zero LD_LIBRARY_PATH)
 # Windows x64:
 pip install https://github.com/shpeckman/MemKernel/releases/download/v1.3.0/memkernel-1.3.0-cp312-cp312-win_amd64.whl
 
@@ -209,15 +209,14 @@ pip install https://github.com/shpeckman/MemKernel/releases/download/v1.3.0/memk
 # Linux ARM64 (ARMv8.2 with dot product and FP16, glibc 2.39+):
 pip install https://github.com/shpeckman/MemKernel/releases/download/v1.3.0/memkernel-1.3.0-cp312-cp312-linux_aarch64.whl
 
-# macOS 14+ on Apple silicon:
-pip install https://github.com/shpeckman/MemKernel/releases/download/v1.3.0/memkernel-1.3.0-cp312-cp312-macosx_14_0_arm64.whl
-
 # Verify install immediately (pure-CPU self-test & code-limit check):
 memkernel layout --kb 32 128 512 1024
 memkernel audit
 ```
 
-For **C/C++/Rust embedding**, download the matching SDK archive (`memkernel-1.3.0-win-x64-cpu.zip`, `memkernel-1.3.0-linux-x86_64-cpu.tar.gz`, `memkernel-1.3.0-linux-aarch64-cpu.tar.gz` or `memkernel-1.3.0-macos-arm64-metal.tar.gz`) from the release page.
+For **C/C++/Rust embedding**, download the matching SDK archive (`memkernel-1.3.0-win-x64-cpu.zip`, `memkernel-1.3.0-linux-x86_64-cpu.tar.gz` or `memkernel-1.3.0-linux-aarch64-cpu.tar.gz`) from the release page.
+
+On a **Mac**, build from source ([1C](#1c-macos-on-apple-silicon-metal--ninja)): there are no prebuilt macOS packages of `v1.3.0`.
 
 For **RTX GPU acceleration**, build `v1.3.0` from source below: it has no prebuilt CUDA packages. The last ones (CUDA 13.0, SM 86/120, Python 3.12) are in the original project's [`v1.2.1` Release](https://github.com/flufy3d/MemKernel/releases/tag/v1.2.1).
 
@@ -291,7 +290,7 @@ pytest
 
 ### 1C. macOS on Apple silicon (Metal + Ninja)
 
-GitHub Actions builds and tests this for every release, but without models or a physical GPU. A contributor built it on an Apple M4 and ran the tests and the real models with Metal ([report](https://github.com/flufy3d/MemKernel/pull/3)). The prebuilt packages have not been tried on a physical Mac yet; [reports are welcome](https://github.com/flufy3d/MemKernel/issues).
+`v1.3.0` has no prebuilt macOS packages and was not built or tested on a Mac. A contributor built it on an Apple M4 and ran the tests and the real models with Metal on an earlier version ([report](https://github.com/flufy3d/MemKernel/pull/3)).
 
 ```bash
 # 0. Xcode command line tools, CMake, Ninja, Python 3.10+, and the llama.cpp fork next to this repo

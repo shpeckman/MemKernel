@@ -1,6 +1,6 @@
 # Cutting a release
 
-The `build` workflow builds, tests and packages the CPU binaries (Windows, Linux on x86_64 and aarch64) and the Metal binaries (macOS). Pushing a `v*` tag also puts them in a **draft** release. The CUDA archives are built and tested on your own machine and added to the draft by hand.
+The `build` workflow builds, tests and packages the CPU binaries (Windows, Linux on x86_64 and aarch64). Pushing a `v*` tag also puts them in a **draft** release. The CUDA archives are built and tested on your own machine and added to the draft by hand. There are no macOS packages: GitHub's macOS runners are often not available, so Macs build from source.
 
 ## 1. Prepare `main`
 
@@ -10,10 +10,10 @@ The `build` workflow builds, tests and packages the CPU binaries (Windows, Linux
    - `include/memkernel.h`: `MK_VERSION_MAJOR`, `MK_VERSION_MINOR`, `MK_VERSION_PATCH` and `MK_VERSION_STRING`
 2. Add a `## v<version>` section to `CHANGELOG.md`. It becomes the first draft of the release notes.
 3. If the llama.cpp commit changes, update `LLAMA_CPP_COMMIT` in `.github/workflows/build.yml` and the commit in the READMEs and `docs/c_api.md`.
-4. Push to `main` and wait for the `build` workflow to pass. It covers Windows and Linux only.
-5. Start a full run, which adds macOS and the release assets, and wait for it to pass: `gh workflow run build --ref main`
+4. Push to `main` and wait for the `build` workflow to pass.
+5. Start a full run, which adds the release assets, and wait for it to pass: `gh workflow run build --ref main`
 
-Changes to documentation alone start no build. macOS runners can take an hour or more to become free, so the Mac build runs only for a tag or when started by hand.
+Changes to documentation alone start no build.
 
 ## 2. Tag
 
@@ -22,9 +22,9 @@ git tag v1.2.1
 git push origin v1.2.1
 ```
 
-When the workflow finishes, the draft holds four wheels, four SDK archives, the source archive and `SHA256SUMS.txt`. Nobody else can see it yet.
+When the workflow finishes, the draft holds three wheels, three SDK archives, the source archive and `SHA256SUMS.txt`. Nobody else can see it yet.
 
-If GitHub had no free macOS runner ("The job was not acquired by Runner"), choose **Re-run failed jobs**; nothing else needs repeating. If the build itself failed, delete the tag, fix the problem and tag again. If a draft already exists, delete it first: the workflow never overwrites a release.
+If GitHub had no free runner ("The job was not acquired by Runner"), choose **Re-run failed jobs**; nothing else needs repeating. If the build itself failed, delete the tag, fix the problem and tag again. If a draft already exists, delete it first: the workflow never overwrites a release.
 
 ## 3. Add the CUDA archives
 
@@ -58,7 +58,7 @@ gh release upload v1.2.1 release/*cuda13* release/SHA256SUMS.txt --clobber
 
 ## 4. Publish
 
-Edit the notes in the draft, including what was tested and what was not, check that it lists twelve assets, then publish it on GitHub or with:
+Edit the notes in the draft, including what was tested and what was not, check that it lists ten assets (eight without the CUDA archives), then publish it on GitHub or with:
 
 ```bash
 gh release edit v1.2.1 --draft=false
@@ -68,7 +68,7 @@ gh release edit v1.2.1 --draft=false
 
 Each platform runs `test_capi` and `pytest`. It then installs the finished wheel in a clean environment, compiles `test_capi.c` against the finished SDK archive, and checks that no binary depends on a build path or an unexpected library.
 
-CI has no GGUF models and no real GPU, so the tests that load models skip themselves. Embedding and reranking on CUDA, on Metal and on the CPU have to be checked by hand.
+CI has no GGUF models and no real GPU, so the tests that load models skip themselves. Embedding and reranking on CUDA, on Metal and on the CPU have to be checked by hand, and so does everything on macOS.
 
 The Linux x86_64 build also asks DeepSeek six questions and checks the replies, if the repository has a `DEEPSEEK_API_KEY` secret (`gh secret set DEEPSEEK_API_KEY`). Pull requests and tags skip this check.
 
@@ -84,8 +84,6 @@ packager runner install test --config ci/packager.yml --branch main \
 ```
 
 The Python environment needs `numpy nanobind ninja pytest pyyaml`. The workflow `full` runs the same tests and then the DeepSeek check, with a key that stays on your computer (`packager secret set DEEPSEEK_API_KEY`). The steps run with your permissions, so watch only branches that people you trust can push to.
-
-The macOS binaries are built for macOS 14 (`MACOSX_DEPLOYMENT_TARGET` in the workflow) and carry an ad-hoc signature. They are not notarized.
 
 ## The DeepSeek Harness plugin
 
