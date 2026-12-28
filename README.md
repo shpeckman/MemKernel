@@ -442,6 +442,29 @@ tags: [clipboard, osc-52]
 - The index has its own memory next to the chat memory's fixed budget. Changed files are noticed at the next question; git-ignored files are left out.
 - Not covered: other formats such as `.rst`, `memkernel serve`, and the C/C++ API.
 
+**Check that docs still match the code** (no LLM, exit code 1 when something has to be fixed):
+
+```bash
+memkernel docs check ~/projects/app
+```
+
+- *outdated*: the doc uses a name whose definition was removed from the code; the report names the commit and, where it finds one, a similar new name.
+- *worth a look*: the code only used the removed name, or a definition the doc mentions changed since the doc's last commit. These do not fail the check.
+- It needs the git history, and it cannot see behaviour that changed while the names stayed the same.
+- Answers that quote a doc with an outdated name carry a note about it. Run the check again to refresh the notes.
+
+**Answer from facts instead of sections** (fewer tokens per question):
+
+```bash
+memkernel docs facts ~/projects/app --config configs/default_128kb.json   # sends every indexed doc to your LLM provider
+memkernel ui --config configs/default_128kb.json --docs ~/projects/app --doc-facts
+```
+
+- Only new and changed sections are sent. Until their facts are written again, changed sections are loaded from the file.
+- After writing, names and numbers the facts leave out are asked for again, and facts naming code the doc does not have are dropped.
+- `docs check` then also reports sections without up-to-date facts and docs whose facts mention less than 90% of their names, code and numbers (`--min-coverage`). It shows that a name is mentioned, not that the fact is right.
+- Facts are kept in `~/.cache/memkernel/docs` (`docs.facts_dir`).
+
 ---
 
 ## Benchmarks & Documentation

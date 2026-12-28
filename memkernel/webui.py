@@ -392,10 +392,10 @@ function renderState(st){
   $("docsCard").hidden = !docs;
   if (docs) {
     const got = (tr.docs || {}).loaded || [];
-    $("docsCnt").textContent = `${docs.files.length} files · ${docs.n_lines} lines`;
+    $("docsCnt").textContent = `${docs.files.length} files · ${docs.n_lines} lines${docs.n_facts ? ` · ${docs.n_facts} facts` : ""}`;
     $("docsBox").innerHTML =
       `<div style="font-size:11px;color:#94a3b8;margin-bottom:6px;">loaded for the last answer: ${(tr.docs||{}).n_tokens||0} tokens</div>` +
-      got.map(d=>`<div class="item">${esc(d.file)}${d.heading ? " # " + esc(d.heading) : ""}${d.cut ? ' <span class="pill">cut</span>' : ""}</div>`).join("") +
+      got.map(d=>`<div class="item">${esc(d.file)}${d.heading ? " # " + esc(d.heading) : ""}${d.facts ? ` <span class="pill">${d.facts} facts</span>` : ""}${d.cut ? ' <span class="pill">cut</span>' : ""}</div>`).join("") +
       (docs.skipped.length ? `<details style="font-size:11px;color:#94a3b8;"><summary>${docs.skipped.length} files not indexed</summary>${docs.skipped.map(x=>`<div>${esc(x)}</div>`).join("")}</details>` : "");
   }
   const items = s.active_items || [];
@@ -520,6 +520,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     ap.add_argument("--model", default=None, help="Override LLM model")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8847)
+    ap.add_argument("--doc-facts", action="store_true", help="Prefer the facts of `memkernel docs facts` over loading sections")
     ap.add_argument("--docs", nargs="+", metavar="DIR", default=None, help="Answer from the Markdown docs in these folders too")
     args = ap.parse_args(argv)
 
@@ -536,6 +537,8 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     if args.docs:
         cfg.docs.roots = args.docs
+    if args.doc_facts:
+        cfg.docs.facts = True
 
     app = WebUIApp(cfg, lazy_retrieval=(cfg.llm.provider == "mock"))
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(app))
