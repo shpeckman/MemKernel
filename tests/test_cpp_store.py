@@ -123,3 +123,72 @@ def test_c11_abi_binary():
     res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False, env=env)
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "ALL C11 ABI & CONCURRENCY CHECKS PASSED" in res.stdout
+
+
+_LOCKED_CALLS = """
+import json, sys, threading, time
+from memkernel.config import StoreConfig
+from memkernel.embed import CharTokenizer, HashEmbedder, LexReranker
+from memkernel.store import MemKernelStore
+
+in_write = threading.Event()
+
+class SlowEmbedder(HashEmbedder):
+    def embed_names(self, texts):
+        in_write.set()  # the Store write lock is held here
+        time.sleep(0.05)
+        return super().embed_names(texts)
+
+st = MemKernelStore(CharTokenizer(), SlowEmbedder(), LexReranker(), config=StoreConfig(capacity_kb=64))
+native = st._native
+iid = st.write_item("Alice owns svc-a.", src="U", owner="user", tier="durable", entities=["alice"])
+calls = {
+    "cur_day": lambda: native.cur_day,
+    "tick": lambda: native.tick,
+    "style_item_id": lambda: native.style_item_id,
+    "snapshot_bytes": native.snapshot_bytes,
+    "pressure": native.pressure,
+    "usage_json": native.usage_json,
+    "counters": native.counters,
+    "get_entity_name": lambda: native.get_entity_name(0),
+    "item_entities": lambda: native.item_entities(iid),
+    "item_canonical_ids": lambda: native.item_canonical_ids(iid),
+    "is_history_item": lambda: native.is_history_item(iid),
+    "dirty_canonical_clusters": native.dirty_canonical_clusters,
+    "clear_dirty_flags": native.clear_dirty_flags,
+    "compact_name_arena": native.compact_name_arena,
+    "gc_orphan_entities": native.gc_orphan_entities,
+    "evict_to_low_water": native.evict_to_low_water,
+    "shadow_price": native.shadow_price,
+    "eviction_key": lambda: native.eviction_key(iid),
+    "advance_day": native.advance_day,
+    "transaction": lambda: (native.begin_tx(), native.rollback_tx()),
+}
+for letter, (name, call) in zip("abcdefghijklmnopqrstuvwxyz", calls.items(), strict=False):
+    person = "Person" + letter * 3  # no digits: names with literals are not embedded
+    print(name, flush=True)
+    in_write.clear()
+    writer = threading.Thread(target=lambda: st.write_item(
+        f"{person} joined the team.", src="U", owner="user", tier="durable", entities=[person]))
+    writer.start()
+    assert in_write.wait(10), "the write never reached the embedder"
+    call()
+    writer.join()
+st.verify_invariants()
+print("done", flush=True)
+"""
+
+
+def test_store_calls_do_not_deadlock_with_a_write_that_needs_python():
+    # In a subprocess: a deadlock here holds the GIL and would hang the whole test run.
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _LOCKED_CALLS], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        out, err = proc.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, _ = proc.communicate()
+        pytest.fail(f"deadlock in Store.{out.split()[-1] if out.split() else '?'}")
+    assert proc.returncode == 0, err
+    assert out.split()[-1] == "done"

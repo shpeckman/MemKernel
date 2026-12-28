@@ -545,26 +545,28 @@ NB_MODULE(_native, m) {
           nb::arg("query"), nb::arg("hits"), nb::arg("profile"),
           nb::arg("persona_prompt") = mk::kDefaultPersonaPrompt, nb::arg("caller_system") = "");
 
+    // Every method that takes a Store or Session lock must release the GIL first: a background write
+    // holds the Store lock while its tokenizer/embedder callbacks wait for the GIL.
     nb::class_<PyStore>(m, "Store", nb::type_slots(pystore_slots))
         .def(nb::init<const mk::StoreConfig &, nb::object, nb::object, nb::object, mk::LlamaEmbedder *, mk::LlamaReranker *>(),
              nb::arg("cfg"), nb::arg("tok") = nb::none(), nb::arg("emb") = nb::none(), nb::arg("rr") = nb::none(),
              nb::arg("native_emb") = nullptr, nb::arg("native_rr") = nullptr)
         .def_prop_ro("layout", [](const PyStore & s) { return s.st().layout(); })
-        .def_prop_ro("cur_day", [](const PyStore & s) { return s.st().cur_day(); })
-        .def_prop_ro("tick", [](const PyStore & s) { return s.st().tick(); })
-        .def_prop_ro("style_item_id", [](const PyStore & s) { return s.st().style_item_id(); })
-        .def("buffer_bytes", [](const PyStore & s) { return s.st().buffer_bytes(); })
+        .def_prop_ro("cur_day", [](const PyStore & s) { nb::gil_scoped_release rel; return s.st().cur_day(); })
+        .def_prop_ro("tick", [](const PyStore & s) { nb::gil_scoped_release rel; return s.st().tick(); })
+        .def_prop_ro("style_item_id", [](const PyStore & s) { nb::gil_scoped_release rel; return s.st().style_item_id(); })
+        .def("buffer_bytes", [](const PyStore & s) { nb::gil_scoped_release rel; return s.st().buffer_bytes(); })
         .def("verify_invariants", [](const PyStore & s) { nb::gil_scoped_release rel; s.st().verify_invariants(); })
         .def("snapshot_hash", [](const PyStore & s) { nb::gil_scoped_release rel; return s.st().snapshot_hash(); })
-        .def("snapshot_bytes", [](const PyStore & s) { return s.st().snapshot_bytes(); })
-        .def("restore_bytes", [](PyStore & s, const mk::StoreSnapshot & snap) { s.st().restore_bytes(snap); })
-        .def("begin_tx", [](PyStore & s, uint64_t b) { s.st().begin_tx(b); }, nb::arg("staged_bytes") = 0)
-        .def("tx_charge", [](PyStore & s, uint64_t b) { s.st().tx_charge(b); })
-        .def("commit_tx", [](PyStore & s) { s.st().commit_tx(); })
-        .def("rollback_tx", [](PyStore & s) { s.st().rollback_tx(); })
-        .def("pressure", [](const PyStore & s) { return s.st().pressure(); })
-        .def("usage_json", [](const PyStore & s) { return s.st().usage_json(); })
-        .def("counters", [](const PyStore & s) { return s.st().counters(); })
+        .def("snapshot_bytes", [](const PyStore & s) { nb::gil_scoped_release rel; return s.st().snapshot_bytes(); })
+        .def("restore_bytes", [](PyStore & s, const mk::StoreSnapshot & snap) { nb::gil_scoped_release rel; s.st().restore_bytes(snap); })
+        .def("begin_tx", [](PyStore & s, uint64_t b) { nb::gil_scoped_release rel; s.st().begin_tx(b); }, nb::arg("staged_bytes") = 0)
+        .def("tx_charge", [](PyStore & s, uint64_t b) { nb::gil_scoped_release rel; s.st().tx_charge(b); })
+        .def("commit_tx", [](PyStore & s) { nb::gil_scoped_release rel; s.st().commit_tx(); })
+        .def("rollback_tx", [](PyStore & s) { nb::gil_scoped_release rel; s.st().rollback_tx(); })
+        .def("pressure", [](const PyStore & s) { nb::gil_scoped_release rel; return s.st().pressure(); })
+        .def("usage_json", [](const PyStore & s) { nb::gil_scoped_release rel; return s.st().usage_json(); })
+        .def("counters", [](const PyStore & s) { nb::gil_scoped_release rel; return s.st().counters(); })
         .def("raw_pages_bytes", [](const PyStore & s) {
             const auto & v = s.st().raw_pages();
             return nb::bytes(reinterpret_cast<const char *>(v.data()), v.size());
@@ -597,24 +599,24 @@ NB_MODULE(_native, m) {
             nb::gil_scoped_release rel;
             return s.st().read_item_text(iid);
         })
-        .def("get_entity_name", [](const PyStore & s, uint16_t eid) { return s.st().get_entity_name(eid); })
-        .def("item_entities", [](const PyStore & s, uint16_t iid) { return s.st().item_entities(iid); })
-        .def("item_canonical_ids", [](const PyStore & s, uint16_t iid) { return s.st().item_canonical_ids(iid); })
-        .def("is_history_item", [](const PyStore & s, uint16_t iid) { return s.st().is_history_item(iid); })
+        .def("get_entity_name", [](const PyStore & s, uint16_t eid) { nb::gil_scoped_release rel; return s.st().get_entity_name(eid); })
+        .def("item_entities", [](const PyStore & s, uint16_t iid) { nb::gil_scoped_release rel; return s.st().item_entities(iid); })
+        .def("item_canonical_ids", [](const PyStore & s, uint16_t iid) { nb::gil_scoped_release rel; return s.st().item_canonical_ids(iid); })
+        .def("is_history_item", [](const PyStore & s, uint16_t iid) { nb::gil_scoped_release rel; return s.st().is_history_item(iid); })
         .def("active_items", [](const PyStore & s, bool include_history) {
             nb::gil_scoped_release rel;
             return s.st().active_items(include_history);
         }, nb::arg("include_history") = true)
-        .def("dirty_canonical_clusters", [](const PyStore & s) { return s.st().dirty_canonical_clusters(); })
-        .def("clear_dirty_flags", [](PyStore & s) { s.st().clear_dirty_flags(); })
-        .def("compact_name_arena", [](PyStore & s) { return s.st().compact_name_arena(); })
-        .def("gc_orphan_entities", [](PyStore & s) { return s.st().gc_orphan_entities(); })
-        .def("evict_to_low_water", [](PyStore & s, std::optional<double> w) { return s.st().evict_to_low_water(w); }, nb::arg("target_water") = std::nullopt)
-        .def("shadow_price", [](const PyStore & s) { return s.st().shadow_price(); })
-        .def("eviction_key", [](const PyStore & s, uint16_t iid) { return s.st().eviction_key(iid); })
-        .def("evict_one", [](PyStore & s, const std::unordered_set<uint16_t> & p, bool ac) { return s.st().evict_one(p, ac); },
+        .def("dirty_canonical_clusters", [](const PyStore & s) { nb::gil_scoped_release rel; return s.st().dirty_canonical_clusters(); })
+        .def("clear_dirty_flags", [](PyStore & s) { nb::gil_scoped_release rel; s.st().clear_dirty_flags(); })
+        .def("compact_name_arena", [](PyStore & s) { nb::gil_scoped_release rel; return s.st().compact_name_arena(); })
+        .def("gc_orphan_entities", [](PyStore & s) { nb::gil_scoped_release rel; return s.st().gc_orphan_entities(); })
+        .def("evict_to_low_water", [](PyStore & s, std::optional<double> w) { nb::gil_scoped_release rel; return s.st().evict_to_low_water(w); }, nb::arg("target_water") = std::nullopt)
+        .def("shadow_price", [](const PyStore & s) { nb::gil_scoped_release rel; return s.st().shadow_price(); })
+        .def("eviction_key", [](const PyStore & s, uint16_t iid) { nb::gil_scoped_release rel; return s.st().eviction_key(iid); })
+        .def("evict_one", [](PyStore & s, const std::unordered_set<uint16_t> & p, bool ac) { nb::gil_scoped_release rel; return s.st().evict_one(p, ac); },
              nb::arg("protect") = std::unordered_set<uint16_t>{}, nb::arg("allow_core") = true)
-        .def("advance_day", [](PyStore & s, std::optional<int32_t> d) { s.st().advance_day(d); }, nb::arg("day") = std::nullopt)
+        .def("advance_day", [](PyStore & s, std::optional<int32_t> d) { nb::gil_scoped_release rel; s.st().advance_day(d); }, nb::arg("day") = std::nullopt)
         .def("find_or_create_entity", [](PyStore & s, const std::string & raw_name, bool is_event) {
             nb::gil_scoped_release rel;
             return s.st().find_or_create_entity(raw_name, is_event);
@@ -664,7 +666,7 @@ NB_MODULE(_native, m) {
         }, nb::arg("target_ids"), nb::arg("new_text"),
            nb::arg("src") = 0, nb::arg("owner") = 0, nb::arg("tier") = 1,
            nb::arg("entities") = std::vector<std::string>{}, nb::arg("kind") = 2, nb::arg("is_merge") = false)
-        .def("delete_item", [](PyStore & s, uint16_t iid) { return s.st().delete_item(iid); })
+        .def("delete_item", [](PyStore & s, uint16_t iid) { nb::gil_scoped_release rel; return s.st().delete_item(iid); })
         .def("write_style_focus", [](PyStore & s, const std::string & text) {
             nb::gil_scoped_release rel;
             return s.st().write_style_focus(text);
@@ -921,9 +923,9 @@ NB_MODULE(_native, m) {
         .def_prop_ro("cur_day", [](const PySession & s) { return s.impl->cur_day(); })
         .def_prop_ro("turn_counter", [](const PySession & s) { return s.impl->turn_counter(); })
         .def_prop_ro("turns_since_sleep", [](const PySession & s) { return s.impl->turns_since_sleep(); })
-        .def_prop_ro("last_auto_sleep", [](const PySession & s) { return s.impl->last_auto_sleep(); })
-        .def("set_persona_prompt", [](PySession & s, const std::string & p) { s.impl->set_persona_prompt(p); })
-        .def("pending_queue_size", [](const PySession & s) { return s.impl->pending_queue_size(); })
+        .def_prop_ro("last_auto_sleep", [](const PySession & s) { nb::gil_scoped_release rel; return s.impl->last_auto_sleep(); })
+        .def("set_persona_prompt", [](PySession & s, const std::string & p) { nb::gil_scoped_release rel; s.impl->set_persona_prompt(p); })
+        .def("pending_queue_size", [](const PySession & s) { nb::gil_scoped_release rel; return s.impl->pending_queue_size(); })
         .def("prefetch", [](PySession & s, const std::string & partial_text,
                             std::optional<int32_t> max_items, std::optional<int32_t> token_budget) {
             nb::gil_scoped_release rel;
@@ -941,7 +943,7 @@ NB_MODULE(_native, m) {
             nb::gil_scoped_release rel;
             s.impl->resume();
         })
-        .def_prop_ro("is_paused", [](const PySession & s) { return s.impl->is_paused(); })
+        .def_prop_ro("is_paused", [](const PySession & s) { nb::gil_scoped_release rel; return s.impl->is_paused(); })
         .def("set_gpu_priority", [](PySession & s, int32_t priority_level) {
             return s.impl->set_gpu_priority(priority_level);
         }, nb::arg("priority_level"))
@@ -971,7 +973,7 @@ NB_MODULE(_native, m) {
             s.impl->flush(include_window);
         }, nb::arg("include_window") = true)
         .def_prop_ro("write_error_count", [](const PySession & s) { return s.impl->write_error_count(); })
-        .def_prop_ro("last_write_error", [](const PySession & s) { return s.impl->last_write_error(); })
+        .def_prop_ro("last_write_error", [](const PySession & s) { nb::gil_scoped_release rel; return s.impl->last_write_error(); })
         .def("advance_day", [](PySession & s, std::optional<int32_t> next_day, bool consolidate) {
             nb::gil_scoped_release rel;
             return s.impl->advance_day(next_day, consolidate);
