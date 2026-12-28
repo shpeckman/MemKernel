@@ -35,7 +35,7 @@ workflows:
         run: ["{input.python}", -m, pytest, -rs]
         timeout: 1200
 
-  # Asks DeepSeek six questions with your own key: packager secret set DEEPSEEK_API_KEY
+  # Asks DeepSeek nine questions with your own key: packager secret set DEEPSEEK_API_KEY
   full:
     description: The tests, then real replies from DeepSeek
     needs: [test]
