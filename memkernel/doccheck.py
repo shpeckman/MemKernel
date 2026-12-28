@@ -15,7 +15,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 
 from . import common as C
 from .config import DocsConfig
-from .docs import Doc, FactFile, _git, _markdown_files, mentions, read_doc, repository, split_sections, words
+from .docs import Doc, FactFile, _git, _markdown_files, mark_code, mentions, read_doc, repository, split_sections, words
 
 FACTS_SYS = """Turn a section of documentation into facts for a search index. Write one fact per line and nothing else.
 - Cover everything a reader could ask about: every type, method, option, default, limit, key, event, error and rule.
@@ -39,14 +39,10 @@ def _split_code(text: str) -> tuple[list[str], list[str], list[str]]:
     inline: list[str] = []
     prose: list[str] = []
     block: list[str] = []
-    fence = ""
-    for ln in text.splitlines():
-        mark = ln.lstrip()[:3]
-        if mark in ("```", "~~~") and fence in ("", mark):
-            fence = "" if fence else mark
-        elif fence:
+    for ln, kind in mark_code(text):
+        if kind == "code":
             block.append(ln)
-        else:
+        elif kind == "prose":
             parts = ln.split("`")
             inline += [p.strip() for p in parts[1:-1:2] if p.strip()]
             prose.append(" ".join(parts[::2]) if len(parts) % 2 else ln)

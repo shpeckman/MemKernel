@@ -150,6 +150,19 @@ def test_a_renamed_method_makes_the_doc_outdated(repo):
     assert o.name == "seek_to" and o.line == 6 and "rename seek" in o.why and o.now == "seek_at"
 
 
+@pytest.mark.parametrize("key", ["color.ui", "color.diff"])
+def test_colored_git_output_does_not_hide_a_removal(repo, key):
+    _git(repo, "config", key, "always")
+    (repo / "player.cr").write_text((repo / "player.cr").read_text().replace("seek_to", "seek_at"))
+    assert [o.now for o in SourceCheck(repo).check(repo / "guide.md").outdated] == ["seek_at"]
+    _commit(repo, "rename seek")
+    assert [o.now for o in SourceCheck(repo).check(repo / "guide.md").outdated] == ["seek_at"]
+
+
+def test_code_in_nested_fences_is_not_prose():
+    assert literals("````md\n```sh\nrun_it # note_this\n```\n````") == ["run_it"]
+
+
 def test_names_the_code_never_had_or_lost_before_are_fine(repo):
     (repo / "guide.md").write_text(DOC + "\nWorks with `ffmpeg_tool`.\n")
     assert not SourceCheck(repo).check(repo / "guide.md").outdated
