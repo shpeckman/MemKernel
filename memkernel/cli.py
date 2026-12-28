@@ -41,6 +41,8 @@ def _cmd_chat(args) -> int:
         cfg.session.model = args.model
     if args.window_k is not None:
         cfg.session.window_k = args.window_k
+    if args.docs:
+        cfg.docs.roots = args.docs
 
     sess = MemKernelSession.from_config(cfg, lazy_retrieval=(cfg.retrieval.backend != "llama_cpp"))
     if args.load:
@@ -102,6 +104,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_chat.add_argument("--window-k", type=int, default=None)
     p_chat.add_argument("--load", default=None, help="Load .npz memory snapshot")
     p_chat.add_argument("--save", default=None, help="Save .npz memory snapshot on exit")
+    p_chat.add_argument("--docs", nargs="+", metavar="DIR", default=None, help="Answer from the Markdown docs in these folders too")
     p_chat.set_defaults(func=_cmd_chat)
 
     p_ui = sub.add_parser("ui", help="Launch Glass-Box WebUI")
@@ -111,6 +114,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_ui.add_argument("--model", default=None)
     p_ui.add_argument("--host", default="127.0.0.1")
     p_ui.add_argument("--port", type=int, default=8847)
+    p_ui.add_argument("--docs", nargs="+", metavar="DIR", default=None, help="Answer from the Markdown docs in these folders too")
 
     p_srv = sub.add_parser("serve", help="Run the local HTTP memory service (one store per project)")
     add_serve_arguments(p_srv)
@@ -129,6 +133,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             ui_args += ["--capacity-kb", str(args.capacity_kb)]
         if args.model:
             ui_args += ["--model", args.model]
+        if args.docs:
+            ui_args += ["--docs", *args.docs]
         ui_args += ["--host", args.host, "--port", str(args.port)] + rest
         webui_main(ui_args)
         return 0
