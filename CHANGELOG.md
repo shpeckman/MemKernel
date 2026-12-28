@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.3.1 — 2026-12-28
+
+### Fixed
+
+- bindings: stop store calls from deadlocking with background writes
+
 ## v1.3.0 — 2026-12-28
 
 ### Added
