@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from memkernel.config import DocsConfig, MemKernelConfig, OpsConfig, SessionConfig, StoreConfig
-from memkernel.docs import DOCS_SYS, DocIndex, parse_frontmatter, split_sections
+from memkernel.docs import DOCS_SYS, DocIndex, Line, parse_frontmatter, split_sections
 from memkernel.embed import CharTokenizer, HashEmbedder, LexReranker
 from memkernel.llm import MockLLMBackend
 from memkernel.session import MemKernelSession
@@ -81,8 +81,8 @@ def test_headings_inside_code_blocks_do_not_split():
 def test_index_lines_and_skipped_files(folder):
     docs = _index(folder)
     (doc,) = docs.files.values()
-    assert doc.lines()[0][1] == f"{doc.id} guide/clipboard.md [clipboard osc-52] Copy and paste text and images."
-    assert len(doc.id) == 8 and [h for h, _ in doc.lines()] == [None, "Copying images", "Pasting text"]
+    assert doc.lines()[0].text == f"{doc.id} guide/clipboard.md [clipboard osc-52] Copy and paste text and images."
+    assert len(doc.id) == 8 and [ln.heading for ln in doc.lines()] == [None, "Copying images", "Pasting text"]
     assert docs.summary()["skipped"] == ["guide/blank.md: no title", "guide/plain.md: no title"]
 
 
@@ -94,7 +94,8 @@ def test_loads_the_matching_section(folder):
 
 
 def test_a_file_and_its_section_are_loaded_once(folder):
-    got = _index(folder)._load([(i, h) for i in _index(folder).files for h in ("Copying images", None)])
+    docs = _index(folder)
+    got = docs._load([(i, Line("", h)) for i in docs.files for h in ("Copying images", None)])
     assert got.block.count("write_cmd") == 1 and "Intro words." in got.block and "paste_cmd" in got.block
 
 
@@ -102,7 +103,7 @@ def test_budget_cuts_and_says_so(folder):
     big = "---\ntitle: Big\ndescription: Big file.\n---\n## Long part\n" + "row of words\n" * 500
     (folder / "big.md").write_text(big, encoding="utf-8")
     docs = _index(folder, token_budget=200)
-    got = docs._load([(d.id, "Long part") for d in docs.files.values() if d.title == "Big"])
+    got = docs._load([(d.id, Line("", "Long part")) for d in docs.files.values() if d.title == "Big"])
     assert got.n_tokens <= 200 and got.loaded[0]["cut"] and "[cut here" in got.block
 
 

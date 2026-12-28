@@ -8,6 +8,8 @@ from typing import Optional
 
 from . import common as C
 from .config import MemKernelConfig, StoreConfig
+from .doccheck import check_folders, print_report, report_json, write_folders
+from .llm import build_llm_client
 from .serve import add_arguments as add_serve_arguments, run as _cmd_serve
 from .session import MemKernelSession
 from .store import compute_layout
@@ -43,6 +45,8 @@ def _cmd_chat(args) -> int:
         cfg.session.window_k = args.window_k
     if args.docs:
         cfg.docs.roots = args.docs
+    if args.doc_facts:
+        cfg.docs.facts = True
 
     sess = MemKernelSession.from_config(cfg, lazy_retrieval=(cfg.retrieval.backend != "llama_cpp"))
     if args.load:
@@ -85,6 +89,22 @@ def _cmd_chat(args) -> int:
     return 0
 
 
+def _cmd_docs(args) -> int:
+    cfg = MemKernelConfig.from_file(args.config) if args.config else MemKernelConfig()
+    if args.docs_cmd == "check":
+        rep = check_folders(args.dirs, cfg.docs)
+        if args.json:
+            print(report_json(rep))
+        return 0 if print_report(rep, args.min_coverage / 100, (lambda _: None) if args.json else print) else 1
+    cfg.apply_env_overrides()
+    if args.model:
+        cfg.llm.model = args.model
+    rep = write_folders(args.dirs, build_llm_client(cfg.llm), cfg.docs, model=cfg.llm.model)
+    print(f"{rep.n_facts} new facts from {rep.n_sections} sections, {rep.prompt_tokens} prompt and "
+          f"{rep.completion_tokens} completion tokens" + (f", {len(rep.dropped)} dropped for naming unknown code" if rep.dropped else ""))
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="memkernel", description="MemKernel CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -105,6 +125,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_chat.add_argument("--load", default=None, help="Load .npz memory snapshot")
     p_chat.add_argument("--save", default=None, help="Save .npz memory snapshot on exit")
     p_chat.add_argument("--docs", nargs="+", metavar="DIR", default=None, help="Answer from the Markdown docs in these folders too")
+    p_chat.add_argument("--doc-facts", action="store_true", help="Prefer the facts of `memkernel docs facts` over loading sections")
     p_chat.set_defaults(func=_cmd_chat)
 
     p_ui = sub.add_parser("ui", help="Launch Glass-Box WebUI")
@@ -116,12 +137,27 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_ui.add_argument("--port", type=int, default=8847)
     p_ui.add_argument("--docs", nargs="+", metavar="DIR", default=None, help="Answer from the Markdown docs in these folders too")
 
+    p_ui.add_argument("--doc-facts", action="store_true", help="Prefer the facts of `memkernel docs facts` over loading sections")
+
     p_srv = sub.add_parser("serve", help="Run the local HTTP memory service (one store per project)")
     add_serve_arguments(p_srv)
     p_srv.set_defaults(func=_cmd_serve)
 
+    p_docs = sub.add_parser("docs", help="Check Markdown docs against the code, or write facts from them")
+    docs_sub = p_docs.add_subparsers(dest="docs_cmd", required=True)
+    p_check = docs_sub.add_parser("check", help="Find outdated names in docs and gaps in their facts (no LLM; exit 1 if any)")
+    p_check.add_argument("dirs", nargs="+", metavar="DIR")
+    p_check.add_argument("--config", default=None)
+    p_check.add_argument("--min-coverage", type=float, default=90, metavar="PERCENT", help="Lowest share of a doc's names its facts must mention")
+    p_check.add_argument("--json", action="store_true")
+    p_facts = docs_sub.add_parser("facts", help="Have the LLM write facts for new and changed sections (sends the docs to it)")
+    p_facts.add_argument("dirs", nargs="+", metavar="DIR")
+    p_facts.add_argument("--config", default=None)
+    p_facts.add_argument("--model", default=None)
+    p_docs.set_defaults(func=_cmd_docs)
+
     args, rest = ap.parse_known_args(argv)
-    if rest and args.cmd == "serve":
+    if rest and args.cmd in ("serve", "docs"):
         ap.error(f"unrecognized arguments: {' '.join(rest)}")
     if args.cmd == "ui":
         ui_args = []
@@ -135,6 +171,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             ui_args += ["--model", args.model]
         if args.docs:
             ui_args += ["--docs", *args.docs]
+        if args.doc_facts:
+            ui_args += ["--doc-facts"]
         ui_args += ["--host", args.host, "--port", str(args.port)] + rest
         webui_main(ui_args)
         return 0

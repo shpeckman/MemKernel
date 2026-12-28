@@ -221,10 +221,15 @@ class DocsConfig:
     roots: list[str] = field(default_factory=list)
     max_sections: int = 3
     token_budget: int = 2000
+    facts: bool = False  # answer from facts written by `memkernel docs facts` where they are up to date
+    max_facts: int = 16
+    facts_token_budget: int = 800
+    facts_dir: str = "~/.cache/memkernel/docs"
 
     def __post_init__(self) -> None:
-        if self.max_sections < 1 or self.token_budget < 1:
-            raise ValueError("docs.max_sections and docs.token_budget must be at least 1")
+        for name in ("max_sections", "token_budget", "max_facts", "facts_token_budget"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"docs.{name} must be at least 1")
 
 
 @dataclass

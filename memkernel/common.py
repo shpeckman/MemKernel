@@ -44,6 +44,10 @@ _RE_HARD_LIT = re.compile(
     r"|\b\d{3,}\b"
     r")"
 )
+_RE_CODE_WORD = re.compile(r"[^\W\d]\w*|\d+(?:\.\d+)*")  # one name or number
+_RE_CODE_NAME = re.compile(  # A::B, CamelCase, .method, snake_case, 1.2, 30
+    r"[A-Z]\w*(?:::[A-Z]\w*)+|[A-Z][a-z]\w*[A-Z]\w*|(?<=[\w)\]])\.[a-z_]\w*|\b[a-z]+(?:_[a-z0-9]+)+|\b\d+(?:\.\d+)+\b|\b\d{2,}\b"
+)
 _RE_NORM_SEP = re.compile(r"[^\w\u4e00-\u9fff]+")
 
 
