@@ -216,9 +216,12 @@ class SessionConfig:
 
 @dataclass
 class DocsConfig:
-    """Folders of Markdown docs whose matching sections are loaded into the prompt. Off without folders."""
+    """Folders of Markdown docs to answer from: all of them in every prompt if they fit, else the matching sections."""
 
     roots: list[str] = field(default_factory=list)
+    # Docs up to this many tokens go into the system prompt as a whole, which is cheap where the provider caches
+    # prompt prefixes. 0 always loads matching sections. Not used with `facts`.
+    prefix_budget: int = 0
     max_sections: int = 3
     token_budget: int = 2000
     facts: bool = False  # answer from facts written by `memkernel docs facts` where they are up to date
@@ -230,6 +233,8 @@ class DocsConfig:
         for name in ("max_sections", "token_budget", "max_facts", "facts_token_budget"):
             if getattr(self, name) < 1:
                 raise ValueError(f"docs.{name} must be at least 1")
+        if self.prefix_budget < 0:
+            raise ValueError("docs.prefix_budget must not be negative")
 
 
 @dataclass

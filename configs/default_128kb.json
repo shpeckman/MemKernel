@@ -25,6 +25,9 @@
     "n_gpu_layers": 999,
     "rerank_chunk_size": 8
   },
+  "docs": {
+    "prefix_budget": 32000
+  },
   "ops": {
     "evict_chunk": 6,
     "k_ctx": 28,
