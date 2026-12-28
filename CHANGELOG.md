@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.3.0 — 2026-12-28
+
+### Added
+
+- store: C++ Store::write_items() 批量预嵌入写入 (#11)
+- reranker: 原生支持双向编码器重排模型 (#9)
+- config: reply tersely in the default 128 KB config
+
+### Fixed
+
+- npz,store: 原子写入 npz（POSIX/Windows）与汉字 BM25 二元组切分 (#10)
+- llm: ask for JSON in json_object mode
+- ops: retire outdated facts on conflicting writes
+- ops: confirm replacements before dropping facts
+- session: keep older user facts in the profile
+- ops: stop losing batches to cut-off extraction replies
+- audit: check every package file and enforce the documented limits
+
 ## v1.2.1 — 2026-12-23
 
 Prebuilt Linux ARM64 packages, and Q8_0 models by default. Existing function signatures and struct layouts are unchanged.

@@ -10,9 +10,9 @@ extern "C" {
 #endif
 
 #define MK_VERSION_MAJOR 1
-#define MK_VERSION_MINOR 2
-#define MK_VERSION_PATCH 1
-#define MK_VERSION_STRING "1.2.1"
+#define MK_VERSION_MINOR 3
+#define MK_VERSION_PATCH 0
+#define MK_VERSION_STRING "1.3.0"
 
 #if defined(_WIN32)
 #  if defined(MK_BUILDING_DLL)
