@@ -141,7 +141,7 @@ jobs:
       - name: Run pytest
         run: python -m pytest -rs
 
-      # Asks DeepSeek six questions, so it needs a DEEPSEEK_API_KEY repository secret and is skipped without one.
+      # Asks DeepSeek nine questions, so it needs a DEEPSEEK_API_KEY repository secret and is skipped without one.
       # Not for pull requests, whose code must not see the key, nor for tags: an API outage must not block a release.
       - name: Check real replies
         if: matrix.os == 'ubuntu-24.04' && github.event_name != 'pull_request' && github.ref_type != 'tag'
