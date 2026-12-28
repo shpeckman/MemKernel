@@ -437,6 +437,14 @@ tags: [clipboard, osc-52]
 ---
 ```
 
+**Small docs go in whole.** Docs of up to `docs.prefix_budget` tokens (32,000 in `configs/default_128kb.json`, otherwise 0 = off) are put into the system prompt, ahead of everything that changes between questions, so the provider's prompt cache holds them:
+
+- Nothing is searched, so nothing is missed, and no index has to be built.
+- Every question sends all of these docs to your LLM provider. Cached tokens are cheap at DeepSeek; without a prompt cache, or with a local model, leave it at 0.
+- An edited file, or a pause long enough for the provider to drop its cache, costs the full price once.
+
+**Larger docs are searched:**
+
 - One index line per file, `<hash> <file> [tag tag] <description>`, and one per `## heading`. The best 3 matches are read from the files and added to that question only, up to 2,000 tokens (`docs.max_sections`, `docs.token_budget`). These excerpts are sent to your LLM provider.
 - Search sees only the description, tags and headings, so name there what people will ask for.
 - The index has its own memory next to the chat memory's fixed budget. Changed files are noticed at the next question; git-ignored files are left out.
@@ -453,7 +461,7 @@ memkernel docs check ~/projects/app
 - It needs the git history, and it cannot see behaviour that changed while the names stayed the same.
 - Answers that quote a doc with an outdated name carry a note about it. Run the check again to refresh the notes.
 
-**Answer from facts instead of sections** (fewer tokens per question):
+**Answer from facts instead of sections** (fewer tokens per question; `--doc-facts` also turns the whole-docs prompt off):
 
 ```bash
 memkernel docs facts ~/projects/app --config configs/default_128kb.json   # sends every indexed doc to your LLM provider

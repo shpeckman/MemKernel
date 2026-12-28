@@ -21,7 +21,7 @@ from . import common as C
 from . import ops as O
 from . import store as S
 from .config import DEFAULT_PERSONA_PROMPT, MemKernelConfig, OpsConfig, SessionConfig, StoreConfig
-from .docs import DOCS_SYS, DocIndex, DocsRead
+from .docs import DocIndex, DocsRead
 from .embed import build_retrieval_stack, quantize_int8, unit_rows_int8
 from .llm import build_llm_client
 
@@ -278,7 +278,7 @@ class MemKernelSession:
         return str(_N.format_profile_block(prof))
 
     def _build_system_prompt(self) -> str:
-        caller = [str(self.cfg.caller_system or "").strip(), DOCS_SYS if self.docs is not None else ""]
+        caller = [str(self.cfg.caller_system or "").strip(), self.docs.system_text() if self.docs is not None else ""]
         return str(_N.build_system_prompt(
             self._resolve_persona_prompt(),
             "\n\n".join(c for c in caller if c),

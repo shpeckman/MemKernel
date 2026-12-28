@@ -392,9 +392,9 @@ function renderState(st){
   $("docsCard").hidden = !docs;
   if (docs) {
     const got = (tr.docs || {}).loaded || [];
-    $("docsCnt").textContent = `${docs.files.length} files · ${docs.n_lines} lines${docs.n_facts ? ` · ${docs.n_facts} facts` : ""}`;
+    $("docsCnt").textContent = `${docs.files.length} files · ` + (docs.prefix ? "all in every prompt" : `${docs.n_lines} lines${docs.n_facts ? ` · ${docs.n_facts} facts` : ""}`);
     $("docsBox").innerHTML =
-      `<div style="font-size:11px;color:#94a3b8;margin-bottom:6px;">loaded for the last answer: ${(tr.docs||{}).n_tokens||0} tokens</div>` +
+      `<div style="font-size:11px;color:#94a3b8;margin-bottom:6px;">${docs.prefix ? `${docs.all_tokens} tokens at the start of each prompt` : `loaded for the last answer: ${(tr.docs||{}).n_tokens||0} tokens` + (docs.all_tokens ? ` (all docs: ${docs.all_tokens}, too many for docs.prefix_budget)` : "")}</div>` +
       got.map(d=>`<div class="item">${esc(d.file)}${d.heading ? " # " + esc(d.heading) : ""}${d.facts ? ` <span class="pill">${d.facts} facts</span>` : ""}${d.cut ? ' <span class="pill">cut</span>' : ""}</div>`).join("") +
       (docs.skipped.length ? `<details style="font-size:11px;color:#94a3b8;"><summary>${docs.skipped.length} files not indexed</summary>${docs.skipped.map(x=>`<div>${esc(x)}</div>`).join("")}</details>` : "");
   }
