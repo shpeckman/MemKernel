@@ -35,6 +35,7 @@ _RE_XML_TAG = re.compile(
     r"</?(?:profile|recalled_memory|tool_response|memory|system|user|assistant)\b[^>]*>",
     re.IGNORECASE,
 )
+_RE_DOCS_TAG = re.compile(r"<(?=/?docs)", re.IGNORECASE)
 _RE_HARD_LIT = re.compile(
     r"(?:"
     r"\b[A-Za-z_][A-Za-z0-9_]*(?:[./:_\\-][A-Za-z0-9_]+)+\b"

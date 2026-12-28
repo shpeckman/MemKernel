@@ -167,32 +167,49 @@ def mentions(text: str, name: str) -> bool:
     return f" {' '.join(parts)} ".lower() in f" {' '.join(words(text))} ".lower()
 
 
+def mark_code(text: str) -> Iterator[tuple[str, str]]:
+    """Yield each line of Markdown with its kind: "prose", "code" inside a code block, or "fence" around one."""
+    fence = ""
+    for ln in text.splitlines():
+        item = ln.strip()
+        mark = item[: len(item) - len(item.lstrip(item[:1]))] if item[:1] in ("`", "~") else ""
+        rest = item[len(mark):]
+        if fence:  # only a fence of the same kind, at least as long and without a language, ends the block
+            closes = mark.startswith(fence) and not rest
+            yield ln, "fence" if closes else "code"
+            fence = "" if closes else fence
+        elif len(mark) >= 3 and not (mark[0] == "`" and "`" in rest):
+            fence = mark
+            yield ln, "fence"
+        else:
+            yield ln, "prose"
+
+
 def split_sections(body: str) -> list[tuple[str, str]]:
     """Split `body` at its `## headings` into (heading, text); text before the first one has the heading ""."""
     parts: list[tuple[str, list[str]]] = [("", [])]
-    fence = ""
-    for ln in body.splitlines():
-        mark = ln.lstrip()[:3]
-        if mark in ("```", "~~~") and fence in ("", mark):
-            fence = "" if fence else mark
-        elif not fence and ln.startswith("## "):
+    for ln, kind in mark_code(body):
+        if kind == "prose" and ln.startswith("## "):
             parts.append((ln[3:].strip().rstrip("#").strip(), []))
         parts[-1][1].append(ln)
     return [(h, "\n".join(ls).strip()) for h, ls in parts if any(ln.strip() for ln in ls)]
 
 
 def _git(root: Path, *args: str) -> str:
+    """Return what git prints, never colored, or "" if it fails."""
+    plain = [a for key in ("ui", "diff", "grep") for a in ("-c", f"color.{key}=false")]
     try:
-        got = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=30)
+        got = subprocess.run(["git", "-C", str(root), *plain, *args], capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return ""
     return got.stdout.decode("utf-8", "replace") if got.returncode == 0 else ""
 
 
 def _markdown_files(root: Path) -> Iterator[Path]:
-    """Yield the `.md` files below `root`: what git tracks or would add, else all outside hidden folders."""
+    """Yield the `.md` files below `root`: what git tracks or would add, or outside git all but hidden folders."""
     listed = [root / n for n in _git(root, "ls-files", "-coz", "--exclude-standard", "--", "*.md").split("\0") if n]
-    if not listed:
+    # In a repository an empty list means that all files are ignored, or that git failed: never read them then.
+    if not listed and not any((p / ".git").exists() for p in (root, *root.parents)):
         listed = [p for p in root.rglob("*.md") if not any(s.startswith(".") for s in p.relative_to(root).parts)]
     for path in sorted(set(listed)):
         if path.is_file() and path.resolve().is_relative_to(root):  # no links out of the folder
@@ -226,13 +243,7 @@ def read_doc(path: Path, top: Path) -> tuple[Optional[Doc], str]:
 
 def _neutralize(text: str) -> str:
     """Defuse tags that could end the `<docs>` block or imitate other prompt blocks."""
-    out = C.neutralize_xml(text)
-    low = out.lower()
-    for tag in ("</docs", "<docs"):
-        while (i := low.find(tag)) >= 0:
-            out = f"{out[:i]}[{out[i + 1:]}"
-            low = out.lower()
-    return out
+    return C._RE_DOCS_TAG.sub("[", C.neutralize_xml(text))
 
 
 class DocIndex:
@@ -358,7 +369,7 @@ class DocIndex:
 
     def _build(self, lines: dict[str, list[Line]]) -> None:
         """Write all lines to a fresh store, large enough that none is evicted."""
-        self._store, self._owner = None, {}
+        self._store, self._owner, self._lines = None, {}, {}  # nothing is held if this fails
         n_lines = sum(map(len, lines.values()))
         if not n_lines:
             return
