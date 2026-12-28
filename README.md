@@ -110,7 +110,7 @@ None of them has a voiceover; the on-screen text carries the story.
 
 ## Official Benchmark Results (v1.0.0 · Ring-0 engine, Strict 128 KB, `deepseek-v4.1-flash`)
 
-Full breakdown and ablations in [`docs/v05_ring0_math.md`](docs/v05_ring0_math.md). Measured on the v0.5 Ring-0 engine and carried unchanged into the v1.0.0 release; the full benchmarks were not re-run for v1.1.0, v1.2.0 or v1.2.1.
+Full breakdown and ablations in [`docs/v05_ring0_math.md`](docs/v05_ring0_math.md). Measured on the v0.5 Ring-0 engine and carried unchanged into the v1.0.0 release; the full benchmarks were not re-run for v1.1.0, v1.2.0, v1.2.1 or v1.3.0.
 
 ### 1. LoCoMo Full 10 Dialogues (1,986 QAs, Strict 128 KB)
 
@@ -192,32 +192,34 @@ Inspect exact 5-zone allocations for any capacity tier with `memkernel layout`:
 
 ---
 
-## Quickstart (Prebuilt `v1.2.1` Releases or Source Build)
+## Quickstart (Prebuilt `v1.3.0` Releases or Source Build)
 
-### 0. Fast Deploy from GitHub Releases (`v1.2.1` — Zero Compiler Required)
+### 0. Fast Deploy from GitHub Releases (`v1.3.0` — Zero Compiler Required)
 
-**Windows. Linux. macOS. One wheel. No compiler.** Prebuilt binaries for **Windows x64** and **Linux x86_64** (both zero-CUDA universal **CPU AVX2** and **CUDA 13.0**), **Linux ARM64** (**CPU**) and **macOS arm64** (**Metal**) are attached to the [`v1.2.1` Release](https://github.com/flufy3d/MemKernel/releases/tag/v1.2.1):
+**Windows. Linux. macOS. One wheel. No compiler.** Prebuilt binaries for **Windows x64** and **Linux x86_64** (zero-CUDA universal **CPU AVX2**), **Linux ARM64** (**CPU**) and **macOS arm64** (**Metal**) are attached to the [`v1.3.0` Release](https://github.com/shpeckman/MemKernel/releases/tag/v1.3.0):
 
 ```bash
 # Python 3.12 self-contained wheels: CPU on Windows and Linux (AVX2 on x86-64), Metal on macOS (zero CUDA / zero Visual Studio / zero LD_LIBRARY_PATH)
 # Windows x64:
-pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memkernel-1.2.1-cp312-cp312-win_amd64.whl
+pip install https://github.com/shpeckman/MemKernel/releases/download/v1.3.0/memkernel-1.3.0-cp312-cp312-win_amd64.whl
 
 # Linux x86_64 (glibc 2.39+ / Ubuntu 24.04+):
-pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memkernel-1.2.1-cp312-cp312-linux_x86_64.whl
+pip install https://github.com/shpeckman/MemKernel/releases/download/v1.3.0/memkernel-1.3.0-cp312-cp312-linux_x86_64.whl
 
 # Linux ARM64 (ARMv8.2 with dot product and FP16, glibc 2.39+):
-pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memkernel-1.2.1-cp312-cp312-linux_aarch64.whl
+pip install https://github.com/shpeckman/MemKernel/releases/download/v1.3.0/memkernel-1.3.0-cp312-cp312-linux_aarch64.whl
 
 # macOS 14+ on Apple silicon:
-pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memkernel-1.2.1-cp312-cp312-macosx_14_0_arm64.whl
+pip install https://github.com/shpeckman/MemKernel/releases/download/v1.3.0/memkernel-1.3.0-cp312-cp312-macosx_14_0_arm64.whl
 
 # Verify install immediately (pure-CPU self-test & code-limit check):
 memkernel layout --kb 32 128 512 1024
 memkernel audit
 ```
 
-For **RTX GPU acceleration (CUDA 13.0, SM 86/120)** or **C/C++/Rust embedding**, download the matching SDK archive (`memkernel-1.2.1-{win-x64,linux-x86_64}-{cpu,cuda13-sm86_120-py312}.{zip,tar.gz}`, `memkernel-1.2.1-linux-aarch64-cpu.tar.gz` or `memkernel-1.2.1-macos-arm64-metal.tar.gz`) from the release page, or build from source below for other Python versions / CUDA architectures.
+For **C/C++/Rust embedding**, download the matching SDK archive (`memkernel-1.3.0-win-x64-cpu.zip`, `memkernel-1.3.0-linux-x86_64-cpu.tar.gz`, `memkernel-1.3.0-linux-aarch64-cpu.tar.gz` or `memkernel-1.3.0-macos-arm64-metal.tar.gz`) from the release page.
+
+For **RTX GPU acceleration**, build `v1.3.0` from source below: it has no prebuilt CUDA packages. The last ones (CUDA 13.0, SM 86/120, Python 3.12) are in the original project's [`v1.2.1` Release](https://github.com/flufy3d/MemKernel/releases/tag/v1.2.1).
 
 ---
 
