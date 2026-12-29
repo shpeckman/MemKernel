@@ -615,6 +615,7 @@ private:
     struct Plan {
         std::vector<uint16_t> archive;  // items that become history
         std::vector<uint16_t> erase;    // items that go, evicted ones included
+        std::vector<EdgeRec> cut;       // links that go although their item stays
         std::vector<uint16_t> keep;     // entities that the new items use, so they stay
         std::vector<uint8_t> stored;    // per staged item: whether it is stored
         uint16_t date_from = kNone16;   // the item whose date the new ones take over
@@ -659,7 +660,10 @@ private:
     void verify_invariants_unlocked() const;
     void check_inv_unlocked() const;
     UsedCounts used_counts_unlocked() const;
-    double pressure_of(const UsedCounts & u) const;
+    // How full the store is for more facts. Entities do not count, because links to them can go without a fact.
+    double fact_pressure_of(const UsedCounts & u) const;
+    double link_pressure_of(const UsedCounts & u) const;  // the same for the links, the entities and their names
+    double pressure_of(const UsedCounts & u) const { return std::max(fact_pressure_of(u), link_pressure_of(u)); }
     double pressure_unlocked() const;
     StoreSnapshot snapshot_bytes_unlocked() const;
     void restore_bytes_unlocked(StoreSnapshot snap);

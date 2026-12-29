@@ -1166,13 +1166,20 @@ Store::UsedCounts Store::used_counts_unlocked() const {
     return u;
 }
 
-double Store::pressure_of(const UsedCounts & u) const {
+double Store::fact_pressure_of(const UsedCounts & u) const {
     return std::max({
         static_cast<double>(u.pages) / static_cast<double>(layout_.P),
         static_cast<double>(u.index) / static_cast<double>(layout_.I),
         static_cast<double>(u.items) / static_cast<double>(layout_.M),
         static_cast<double>(u.edges) / static_cast<double>(layout_.G),
     });
+}
+
+double Store::link_pressure_of(const UsedCounts & u) const {
+    return std::max({
+        static_cast<double>(u.edges) / static_cast<double>(layout_.G),
+        static_cast<double>(u.ents) / static_cast<double>(layout_.E),
+        static_cast<double>(u.name_bytes) / static_cast<double>(layout_.name_arena_bytes)});
 }
 
 double Store::pressure_unlocked() const {
@@ -1618,7 +1625,7 @@ public:
     Plan plan;
 
     Planner(const Store & store, const std::unordered_set<uint16_t> & protect)
-        : st_(store), items_(store.items_), used_(store.used_counts_unlocked()),
+        : st_(store), items_(store.items_), edges_(store.edges_), used_(store.used_counts_unlocked()),
           protected_(items_.size(), 0), degree_(store.ents_.size()), live_(store.ents_.size()), kept_(store.ents_.size(), 0) {
         for (uint16_t iid : protect) if (iid < items_.size()) protected_[iid] = 1;
         if (st_.style_item_id_ != kNone16) protected_[st_.style_item_id_] = 1;
@@ -1631,6 +1638,8 @@ public:
     }
 
     double pressure() const { return st_.pressure_of(used_); }
+    double fact_pressure() const { return st_.fact_pressure_of(used_); }
+    double link_pressure() const { return st_.link_pressure_of(used_); }
 
     bool is_active(uint16_t iid) const {
         return iid < items_.size() && items_[iid].status == static_cast<uint8_t>(ItemStatus::ACTIVE);
@@ -1646,10 +1655,11 @@ public:
         used_.pages -= items_[iid].n_pages;
         used_.index -= items_[iid].n_index;
         used_.items -= 1;
-        for (const auto & g : st_.edges_) {
+        for (auto & g : edges_) {
             if (g.item_id != iid) continue;
             used_.edges -= 1;
             degree_[g.ent_id] -= 1;
+            g = empty_edge();
         }
         items_[iid] = empty_item();
         plan.erase.push_back(iid);
@@ -1678,10 +1688,49 @@ public:
         return victim;
     }
 
+    // Frees entities without the loss of a fact: those without items, then the oldest link of the lowest band to an entity
+    // that connects its item with no other. Every item keeps its event and at least one link.
+    bool trim_links(int32_t max_band = kTopBand) {
+        if (drop_orphans()) {
+            plan.drops_orphans = true;
+            return true;
+        }
+        std::vector<int32_t> n_sharing(st_.ents_.size(), 0);  // by canonical entity
+        std::vector<int32_t> n_links(items_.size(), 0);
+        for (const auto & g : edges_) {
+            if (g.item_id == kNone16) continue;
+            n_sharing[st_.ents_[g.ent_id].canonical_id] += 1;
+            n_links[g.item_id] += 1;
+        }
+        EdgeRec * worst = nullptr;
+        std::pair<int32_t, uint32_t> worst_key;
+        for (auto & g : edges_) {
+            if (g.item_id == kNone16 || n_links[g.item_id] < 2 || protected_[g.item_id] || kept_[g.ent_id]) continue;
+            const ItemRec & it = items_[g.item_id];
+            const EntRec & e = st_.ents_[g.ent_id];
+            if (n_sharing[e.canonical_id] > 1 || (e.flags & kEfEvent) != 0 || it.parent_event == g.ent_id) continue;
+            const std::pair<int32_t, uint32_t> key{band_of(it), it.created};
+            if (key.first > max_band || (worst && key >= worst_key)) continue;
+            worst = &g;
+            worst_key = key;
+        }
+        if (!worst) return false;
+        plan.cut.push_back(*worst);
+        used_.edges -= 1;
+        degree_[worst->ent_id] -= 1;
+        if (ranking_) {
+            auto & ents = ranking_->ents[worst->item_id];
+            ents.erase(std::find(ents.begin(), ents.end(), worst->ent_id));
+        }
+        *worst = empty_edge();
+        if (drop_orphans()) plan.drops_orphans = true;
+        return true;
+    }
+
     // Reserves the place of a text and evicts for it where needed. Changes nothing unless the answer is FITS. A text that
     // spares higher ranks evicts only items of its own eviction band or a lower one.
     Room add(const StagedItem & item, bool spares_higher_ranks) {
-        if (meta_tier(item.rec.meta) == ItemTier::BUFFER && pressure() >= st_.cfg_.low_water_online) return Room::HELD_BACK;
+        if (meta_tier(item.rec.meta) == ItemTier::BUFFER && fact_pressure() >= st_.cfg_.low_water_online) return Room::HELD_BACK;
         if (item.n_pages > st_.max_item_pages()) return Room::FULL;
 
         UsedCounts need;
@@ -1727,8 +1776,8 @@ public:
             live_[eid] = 1;
         }
         while (!fits(used_, need)) {
-            if (drop_orphans()) plan.drops_orphans = true;
-            else if (!evict(true, max_band)) throw InvariantError("planned room for a text is missing");
+            if (fits_facts(used_, need) && trim_links(max_band)) continue;
+            if (!evict(true, max_band)) throw InvariantError("planned room for a text is missing");
         }
         for (const auto * name : news) new_keys_.insert(name->key);
         add_counts(used_, need);
@@ -1762,7 +1811,8 @@ private:
     struct Value {
         uint16_t iid;
         int32_t band;
-        double scale;
+        double weight;  // trust and recency
+        double bytes;   // without the links
         double fixed;
     };
     struct Ranking {
@@ -1799,7 +1849,7 @@ private:
         const auto & cfg = st_.cfg_;
         const auto & L = st_.layout_;
         ranking_.emplace(Ranking{Leverage(L.dim, L.M), {}, std::vector<std::vector<uint16_t>>(items_.size())});
-        for (const auto & g : st_.edges_) if (g.item_id != kNone16) ranking_->ents[g.item_id].push_back(g.ent_id);
+        for (const auto & g : edges_) if (g.item_id != kNone16) ranking_->ents[g.item_id].push_back(g.ent_id);
         std::vector<int32_t> slot(items_.size(), -1);
         for (int32_t s = 0; s < L.I; ++s) {
             const uint16_t iid = st_.idx_meta_[s].item_id;
@@ -1819,11 +1869,10 @@ private:
             const double recency = 0.80 + 0.20 * std::exp(-static_cast<double>(age) / 30.0);
             const double bytes = static_cast<double>(
                 static_cast<int32_t>(it.n_pages) * L.page_bytes + static_cast<int32_t>(it.n_index) * L.index_entry_bytes +
-                static_cast<int32_t>(kItemEntryBytes) +
-                static_cast<int32_t>(ranking_->ents[iid].size()) * static_cast<int32_t>(kEdgeEntryBytes));
+                static_cast<int32_t>(kItemEntryBytes));
             const double use = 0.35 * static_cast<double>(std::min<int32_t>(it.lit_count, 6)) +
                                0.55 * std::log2(1.0 + static_cast<double>(it.useful_hits));
-            ranking_->values.push_back({iid, band_of(it), rho * recency / std::max(1.0, bytes / 100.0), cfg.evict_beta * use});
+            ranking_->values.push_back({iid, band_of(it), rho * recency, bytes, cfg.evict_beta * use});
         }
         ranking_->leverage.factor();
     }
@@ -1833,7 +1882,8 @@ private:
         for (uint16_t eid : ranking_->ents[v.iid]) unique += 1.0 / static_cast<double>(std::max<int32_t>(1, degree_[eid]));
         // Semantic log-det leave-one-out bit loss: -0.5 * log2(1 - h_i)
         const double semantic = -0.5 * std::log2(std::max(1e-4, 1.0 - ranking_->leverage.of(v.iid)));
-        const double psi = v.scale * (semantic + v.fixed + st_.cfg_.evict_beta * unique);
+        const double bytes = v.bytes + static_cast<double>(ranking_->ents[v.iid].size() * kEdgeEntryBytes);
+        const double psi = v.weight / std::max(1.0, bytes / 100.0) * (semantic + v.fixed + st_.cfg_.evict_beta * unique);
         return {v.band, py_round(psi, 6), items_[v.iid].created};
     }
 
@@ -1846,10 +1896,14 @@ private:
         to.name_bytes += more.name_bytes;
     }
 
+    bool fits_facts(const UsedCounts & used, const UsedCounts & need) const {
+        const auto & L = st_.layout_;
+        return used.pages + need.pages <= L.P && used.index + need.index <= L.I && used.items + need.items <= L.M;
+    }
+
     bool fits(const UsedCounts & used, const UsedCounts & need) const {
         const auto & L = st_.layout_;
-        return used.pages + need.pages <= L.P && used.index + need.index <= L.I && used.items + need.items <= L.M &&
-               used.ents + need.ents <= L.E && used.edges + need.edges <= L.G &&
+        return fits_facts(used, need) && used.ents + need.ents <= L.E && used.edges + need.edges <= L.G &&
                static_cast<uint64_t>(used.name_bytes) + need.name_bytes <= L.name_arena_bytes;
     }
 
@@ -1867,7 +1921,7 @@ private:
             least.index += items_[i].n_index;
             least.items += 1;
         }
-        for (const auto & g : st_.edges_) {
+        for (const auto & g : edges_) {
             if (g.item_id == kNone16 || !stays[g.item_id]) continue;
             least.edges += 1;
             linked[g.ent_id] = 1;
@@ -1894,6 +1948,7 @@ private:
 
     const Store & st_;
     std::vector<ItemRec> items_;
+    std::vector<EdgeRec> edges_;
     UsedCounts used_;
     UsedCounts brought_;  // what the planned texts take up, without entities that exist
     std::vector<uint8_t> protected_;
@@ -1907,7 +1962,7 @@ private:
 double Store::shadow_price_unlocked() const {
     // Rate-Distortion shadow price lambda_B (bits per 100 bytes):
     // 0.0 when capacity has comfortable slack; min_i psi_i among live non-history items when nearing capacity.
-    return pressure_unlocked() < cfg_.low_water_archive ? 0.0 : Planner(*this, {}).lowest_value();
+    return fact_pressure_of(used_counts_unlocked()) < cfg_.low_water_archive ? 0.0 : Planner(*this, {}).lowest_value();
 }
 
 double Store::shadow_price() const {
@@ -1935,9 +1990,9 @@ int32_t Store::evict_to_low_water(std::optional<double> target_water) {
     int32_t n = 0;
     std::vector<StagedItem> no_items;
     apply(no_items, {}, Room::FITS, [&](Planner & p) {
-        while (p.pressure() > water && (p.evict(false) || p.evict(true))) {}
+        while (p.pressure() > water && ((p.link_pressure() > water && p.trim_links()) || p.evict(false) || p.evict(true))) {}
         n = p.plan.n_evicted;
-        return n > 0;
+        return n > 0 || p.plan.drops_orphans || !p.plan.cut.empty();
     });
     return n;
 }
@@ -2143,6 +2198,14 @@ std::vector<uint16_t> Store::commit_unlocked(const std::vector<StagedItem> & ite
     const uint32_t now = now_unlocked();
     const uint32_t date = plan.date_from == kNone16 ? 0 : items_[plan.date_from].created;
     for (uint16_t iid : plan.archive) archive_item_unlocked(iid, now);
+    for (const auto & link : plan.cut) {
+        const auto g = std::find_if(edges_.begin(), edges_.end(), [&](const EdgeRec & e) {
+            return e.ent_id == link.ent_id && e.item_id == link.item_id;
+        });
+        *g = empty_edge();
+        ents_[link.ent_id].degree -= 1;
+    }
+    if (!plan.cut.empty()) mutation_seq_.fetch_add(1, std::memory_order_release);
     erase_items_unlocked(plan.erase, plan.keep);
     if (plan.erase.empty() && plan.drops_orphans) gc_orphan_entities_unlocked(plan.keep);
     name_vecs_.merge(fresh);
@@ -2265,7 +2328,7 @@ bool Store::retire_item(uint16_t item_id, const std::string & expected_text, Ite
         items_[successor].useful_hits = static_cast<uint16_t>(
             std::min<uint32_t>(65535u, uint32_t(items_[successor].useful_hits) + items_[item_id].useful_hits));
     }
-    if (keeps_history(pressure_unlocked())) archive_item_unlocked(item_id, now_unlocked());
+    if (keeps_history(fact_pressure_of(used_counts_unlocked()))) archive_item_unlocked(item_id, now_unlocked());
     else erase_items_unlocked({item_id});
     count_events("supersedes", 1);
     check_inv_unlocked();
@@ -2289,7 +2352,7 @@ uint16_t Store::revise_item(
         items[0].names = stage_names(item_entities_unlocked(item_id), owner);
         items[0].rec.useful_hits = items_[item_id].useful_hits;
         p.plan.date_from = item_id;  // the remaining part is as old as the original statement
-        if (keeps_history(p.pressure())) p.archive(item_id);
+        if (keeps_history(p.fact_pressure())) p.archive(item_id);
         else p.erase(item_id);
         return true;
     })[0];
@@ -2338,7 +2401,7 @@ uint16_t Store::supersede_items(const std::vector<uint16_t> & target_ids, Staged
         successor.rec.src_count = static_cast<uint16_t>(std::max<size_t>(1, targets.size()));
         successor.rec.merge_gen = static_cast<uint8_t>(std::min(255, max_gen + 1));
 
-        const bool keep_history = !is_merge && keeps_history(p.pressure());
+        const bool keep_history = !is_merge && keeps_history(p.fact_pressure());
         for (uint16_t tid : targets) {
             const bool adds_nothing = is_history_item_unlocked(tid) || repeats(successor.stored.text, read_item_text_unlocked(tid));
             if (keep_history && !adds_nothing) p.archive(tid);

@@ -93,3 +93,53 @@ def test_sleep_empties_a_full_store_to_the_low_water_mark(water: float):
     assert water - 0.05 < st.pressure() <= water
     assert report["evicted"] > 0 and report["reached_low_water"]
     assert st.read_item_text(core) == "User is allergic to penicillin."
+
+
+# ---------------------------------------------------------------- a full entity table
+def _fill_entities(st: MemKernelStore, n: int, start: int = 0, shared: tuple[str, ...] = ("orders",)) -> list[int]:
+    return [st.write_item(f"Order {i} is ready.", entities=[*shared, f"client-{i}", f"parcel-{i}"]) for i in range(start, start + n)]
+
+
+def test_a_store_calls_itself_full_before_it_loses_a_fact():
+    st = _store(64)
+    seen = []
+    while st.stats_counters["evictions"] == 0:
+        seen.append(st.pressure())
+        _fill_entities(st, 1, start=len(seen))
+    assert max(seen) > 0.95 and seen == sorted(seen)
+    used = st.usage_report()
+    assert max(used[k][0] / used[k][1] for k in ("pages", "index", "items", "edges")) > 0.95  # no room for more facts
+
+
+def test_a_full_entity_table_gives_up_links_that_connect_nothing():
+    st = _store(64)
+    event = st._find_or_create_entity("deploy_7", is_event=True)
+    first = st.write_item("The deploy failed.", entities=["vault", "client-x"], parent_event=event)
+    n_ents = st.layout.E
+    ids = _fill_entities(st, n_ents // 2 + 10)
+    used = st.usage_report()
+    assert st.stats_counters["evictions"] == 0 and used["ents"][0] > 0.95 * n_ents
+    assert st.item_entities(first) == ["deploy_7"]
+    assert all("orders" in st.item_entities(i) for i in ids)
+    assert st.item_entities(ids[-1]) == ["orders", f"client-{len(ids) - 1}", f"parcel-{len(ids) - 1}"]
+    assert st.item_entities(ids[0]) == ["orders"]  # the oldest link goes first
+    st.verify_invariants()
+
+
+def test_a_full_entity_table_still_keeps_history():
+    st = _store(64)
+    old = st.write_item("The lunch is at noon.", entities=["lunch"])
+    _fill_entities(st, st.layout.E // 2, shared=())
+    assert st.pressure() > 0.95 and st.shadow_price() == 0.0
+    st.supersede_items([old], "The lunch is at one.", entities=["lunch"])
+    assert st.is_history_item(old)
+    assert st.write_item("User hums.", tier="buffer") in {i["item_id"] for i in st.active_items()}
+
+
+def test_low_water_frees_entities_before_facts():
+    st = _store(64)
+    ids = _fill_entities(st, st.layout.E // 2 + 10)
+    assert st.evict_to_low_water(0.7) == 0
+    assert 0.6 < st.pressure() <= 0.7 and len(st.active_items()) == len(ids)
+    assert st.evict_to_low_water(0.2) > 0 and st.pressure() <= 0.2
+    st.verify_invariants()
