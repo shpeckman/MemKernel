@@ -1009,7 +1009,7 @@ void LLMClient::request(
             error = "bad reply from " + url + ": " + excerpt(reader.error, 500);
         } else if (!res.error.empty() && !reader.done) {
             error = "request error for " + url + ": " + res.error;
-            // Someone waits for a stream, and has waited for as long as the limit allows.
+            // Someone waits for a stream, so a silent server is not given the same time again.
             can_retry = !(reader.stream && res.error == kTimeoutError);
         } else if (res.status < 200 || res.status >= 300) {
             error = "HTTP " + std::to_string(res.status) + " from " + url + ": " + excerpt(reader.body, 500);
