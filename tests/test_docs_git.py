@@ -129,6 +129,20 @@ def test_a_prepared_repository_runs_nothing(tmp_path, cfg, name):
     assert did == {"index": False, "docs check": False, "docs facts": False}
 
 
+def test_git_variables_of_the_environment_run_nothing(tmp_path, cfg, monkeypatch):
+    root, ran, run = _repo(tmp_path / "repo"), tmp_path / "ran", tmp_path / "run.sh"
+    run.write_text(f"#!/bin/sh\necho x >> '{ran}'\nexit 1\n")
+    run.chmod(0o755)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.fsmonitor")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(run))
+    subprocess.run(["git", "-C", str(root), "status"], capture_output=True, stdin=subprocess.DEVNULL, timeout=20)
+    assert ran.exists(), "plain git must run the program, or this test shows nothing"
+    ran.unlink()
+    assert _index(cfg, root).files and not ran.exists()
+    assert not check_folders([str(root)], cfg)["unknown"] and not ran.exists()
+
+
 @pytest.mark.parametrize("name", ["clean filter", "textconv", "diff.external"])
 def test_a_prepared_repository_is_still_checked(tmp_path, name):
     settings, attributes, _, _ = VECTORS[name]
