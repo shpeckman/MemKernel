@@ -8,14 +8,14 @@ Branch: `feat/v05-ring0-math` (isolated git worktree `D:/Projects/MemKernel-v05`
 
 1. **Coarse Top-K Read Path (`cpp/src/mk_store.cpp`) — Forward Log-Det + Query-Conditioned Graph Diffusion + Lock-Free Lexical BM25**:
    - Replaces legacy heuristics (`k_one_hop_reserve`, `tier_bonus`, `src_bonus`, bare `1/sqrt(deg)`) with a scale-invariant peak-normalized relevance $a_j = \exp((s_j - s_{\max}) / \tau) \in (0, 1]$ and exact rank-1 incremental Woodbury / Gram-Schmidt greedy Log-Det selection ($K=24$), paired with hub-safe query-conditioned entity transition $P_{ij}$ diffusing forward only to unselected neighbors and a `U > T > A` anti-crowding guard (`max_a_slots = max(1, K/3)` when unselected `U/T` items exist).
-   - Ephemeral in-RAM `item_text_cache_` / `item_lex_cache_` maintained strictly under `WriteGuard` (`write_item`, `delete_item`, `load`, `restore_bytes`), keeping concurrent `ReadGuard` readers lock-free with **0 detokenize calls on read** (`1.074 ms/query` incl. Python mock callbacks; `< 0.2 ms` pure C++).
+   - Ephemeral in-RAM `item_text_` (the text and words of each item) prepared before a write takes the lock and stored under `WriteGuard`, keeping concurrent `ReadGuard` readers lock-free with **0 detokenize calls on read** (`1.074 ms/query` incl. Python mock callbacks; `< 0.2 ms` pure C++).
 
 2. **Post-Rerank Selection (`cpp/src/mk_store.cpp`) — Stage-1 Light Epistemic Gate + Stage-2 Normalized Facility Location & 1-Step Max Bridge**:
    - Stage 1: Clean `zero_inject` when $\max_i r_i < \tau_{\text{gate}}$ (`0.10`).
    - Stage 2: 1-step Max borrowing from high-confidence seeds ($r_i \ge 0.40$) along rare canonical entities & temporal proximity, followed by cost-aware greedy maximization of the density-normalized semantic + entity + temporal Facility Location submodular objective under `B=640, M=14`.
 
 3. **Rate-Distortion Eviction (`cpp/src/mk_store.cpp`) — Exact Mathematical Dual of Log-Det Read**:
-   - Leave-One-Out Log-Det semantic leverage $h_i = \alpha \rho_i v_i^\top A^{-1} v_i$ via Cholesky solve on $A = I + \alpha \sum_k \rho_k v_k v_k^\top$ ($128 \times 128$, 64 KB transient workspace, computed only during eviction/shadow-price calls) combined with unique entity/literal structural bit loss divided by exact 5-zone physical byte cost $b_i$: $\psi_i = \Delta_i / b_i$.
+   - Leave-One-Out Log-Det semantic leverage $h_i = \alpha \rho_i v_i^\top A^{-1} v_i$ via Cholesky solve on $A = I + \alpha \sum_k \rho_k v_k v_k^\top$ ($128 \times 128$, transient workspace, computed only during eviction/shadow-price calls; each evicted item is taken out by an exact rank-1 down-date of $A^{-1}$ instead of a new factorization) combined with unique entity/literal structural bit loss divided by exact 5-zone physical byte cost $b_i$: $\psi_i = \Delta_i / b_i$.
    - Exposes `Store::shadow_price()` ($\lambda_B = 0$ below `low_water_archive`, $\min_i \psi_i$ at high pressure).
 
 4. **Write Path, Calendar-Anchor Provenance Fix & Balanced Protocol (`cpp/src/mk_ops.cpp`, `cpp/src/mk_store.cpp`, `memkernel/session.py`)**:
