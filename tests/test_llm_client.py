@@ -107,7 +107,7 @@ def call(client: OpenAICompatibleClient, method: str) -> llm.LLMResponse:
 
 # ------------------------------------------------------------------ Retries
 @pytest.mark.parametrize("method", ["chat", "chat_stream"])
-@pytest.mark.parametrize("status", [429, 500, 503])
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
 def test_a_busy_server_is_asked_again(serve, method: str, status: int):
     def answer(h: Handler, n: int):
         if n == 1:
@@ -146,6 +146,44 @@ def test_retry_after_does_not_outlast_the_time_limit(serve, retry_after: str):
     worker.start()
     worker.join(3.0)
     assert out == ["fine"]
+
+
+@pytest.mark.parametrize("method", ["chat", "chat_stream"])
+def test_retries_end_at_the_configured_number(serve, method: str):
+    srv = serve(lambda h, n: h.send({"error": "slow down"}, 503 if n < 6 else 401, Retry_After="0"))
+    with pytest.raises(LLMRequestError, match="HTTP 503"):
+        call(make_client(srv, max_retries=2), method)
+    assert len(srv.requests) == 3
+
+
+@pytest.mark.parametrize("retry_after, least_s", [("2", 1.9), (None, 0.9)])
+def test_the_next_attempt_waits(serve, retry_after: str | None, least_s: float):
+    times: list[float] = []
+
+    def answer(h: Handler, n: int):
+        times.append(time.monotonic())
+        h.send({}, 429, **({"Retry_After": retry_after} if retry_after else {})) if n == 1 else h.send(reply("fine"))
+
+    assert make_client(serve(answer), max_retries=1).chat(MESSAGES).content == "fine"
+    assert times[1] - times[0] >= least_s
+
+
+def hang_up(h: Handler):
+    pass
+
+
+def cut_reply(h: Handler):
+    h.send_response(200)
+    h.send_header("Content-Length", "500")
+    h.end_headers()
+    h.wfile.write(b'{"model": "m", "choi')
+
+
+@pytest.mark.parametrize("breakdown", [hang_up, cut_reply])
+def test_a_lost_connection_is_tried_again(serve, breakdown):
+    srv = serve(lambda h, n: h.send(reply("fine")) if n > 1 else breakdown(h))
+    assert make_client(srv, max_retries=1).chat(MESSAGES).content == "fine"
+    assert len(srv.requests) == 2
 
 
 # ------------------------------------------------------------------ Streams
