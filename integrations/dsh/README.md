@@ -21,19 +21,13 @@ The memory comes from [MemKernel](https://github.com/flufy3d/MemKernel), a small
 
 ## Install
 
-You need Python 3.12, about 1.3 GB for two local models, and a DeepSeek API key or another [supported model](https://github.com/flufy3d/MemKernel/blob/main/docs/dsh.md#1-start-the-service).
+You need x86-64 Linux, Python 3.12, about 1.3 GB for two local models, and a DeepSeek API key or another [supported model](https://github.com/flufy3d/MemKernel/blob/main/docs/dsh.md#1-start-the-service).
 
-**1. Install MemKernel** (1.2.1 or newer; see the [latest release](https://github.com/flufy3d/MemKernel/releases/latest)). Run the line for your system:
+**1. Install MemKernel** (1.2.1 or newer; see the [latest release](https://github.com/flufy3d/MemKernel/releases/latest)):
 
 ```bash
-# Windows x64
-pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memkernel-1.2.1-cp312-cp312-win_amd64.whl
 # Linux x86_64 (Ubuntu 24.04 or newer)
 pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memkernel-1.2.1-cp312-cp312-linux_x86_64.whl
-# Linux ARM64 (Ubuntu 24.04 or newer)
-pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memkernel-1.2.1-cp312-cp312-linux_aarch64.whl
-# macOS 14 or newer, Apple silicon
-pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memkernel-1.2.1-cp312-cp312-macosx_14_0_arm64.whl
 ```
 
 Do not use `pip install memkernel`: that name on PyPI is a different project.
@@ -41,30 +35,15 @@ Do not use `pip install memkernel`: that name on PyPI is a different project.
 **2. Download the two models:**
 
 ```bash
-# Linux and macOS
 mkdir -p ~/.cache/memkernel/models && cd ~/.cache/memkernel/models
 curl -L -o qwen3-embedding-0.6b-q8_0.gguf https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf
 curl -L -o qwen3-reranker-0.6b-q8_0.gguf https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/main/qwen3-reranker-0.6b-q8_0.gguf
 ```
 
-```powershell
-# Windows
-mkdir "$env:LOCALAPPDATA\memkernel\models" -Force; cd "$env:LOCALAPPDATA\memkernel\models"
-curl.exe -L -o qwen3-embedding-0.6b-q8_0.gguf https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf
-curl.exe -L -o qwen3-reranker-0.6b-q8_0.gguf https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/main/qwen3-reranker-0.6b-q8_0.gguf
-```
-
 **3. Start the service** and keep it running while you use dsh:
 
 ```bash
-# Linux and macOS
 export DEEPSEEK_API_KEY=...
-memkernel serve --provider deepseek
-```
-
-```powershell
-# Windows
-$env:DEEPSEEK_API_KEY = "..."
 memkernel serve --provider deepseek
 ```
 
@@ -78,9 +57,9 @@ For `dsh headless`, use `--profile headless`.
 
 **5. Try it**: tell dsh a fact about your project, wait about ten seconds, open a **new** session in the same project and ask for it.
 
-Tested on Windows 11 with dsh 0.3.0-rc.4, 0.3.0-rc.5 and 0.4.0-alpha.1. dsh is a developer preview, so the plugin accepts 0.3.x and 0.4.x only.
+Tested on Linux with dsh 0.4.0-rc.1. dsh is a developer preview, so the plugin accepts 0.3.x and 0.4.x only.
 
-**Speed**: the prebuilt Windows and Linux packages above run on the CPU. Once a project has many memories, a recall can add 3 to 4 seconds to a message. An NVIDIA GPU or an Apple silicon Mac is much faster; for NVIDIA, see the [CUDA packages](https://github.com/flufy3d/MemKernel/releases/latest).
+**Speed**: the prebuilt package above runs on the CPU. Once a project has many memories, a recall can add 3 to 4 seconds to a message. An NVIDIA GPU is much faster: see the [CUDA packages](https://github.com/flufy3d/MemKernel/releases/latest).
 
 ## What leaves your computer
 
@@ -153,19 +132,13 @@ One gap remains: in `dsh headless`, a plugin that sends plain `user` messages ca
 
 ### 安装
 
-需要 Python 3.12、约 1.3 GB 空间放两个本地模型，以及一个 DeepSeek API key（也可以用[其他模型或本地模型](https://github.com/flufy3d/MemKernel/blob/main/docs/dsh.md#1-start-the-service)）。
+需要 x86-64 Linux、Python 3.12、约 1.3 GB 空间放两个本地模型，以及一个 DeepSeek API key（也可以用[其他模型或本地模型](https://github.com/flufy3d/MemKernel/blob/main/docs/dsh.md#1-start-the-service)）。
 
-**1. 安装 MemKernel**（1.2.1 或更新，见[最新版本](https://github.com/flufy3d/MemKernel/releases/latest)），只运行对应你系统的那一行：
+**1. 安装 MemKernel**（1.2.1 或更新，见[最新版本](https://github.com/flufy3d/MemKernel/releases/latest)）：
 
 ```bash
-# Windows x64
-pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memkernel-1.2.1-cp312-cp312-win_amd64.whl
 # Linux x86_64（Ubuntu 24.04 及以上）
 pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memkernel-1.2.1-cp312-cp312-linux_x86_64.whl
-# Linux ARM64（Ubuntu 24.04 及以上）
-pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memkernel-1.2.1-cp312-cp312-linux_aarch64.whl
-# macOS 14 及以上，Apple 芯片
-pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memkernel-1.2.1-cp312-cp312-macosx_14_0_arm64.whl
 ```
 
 不要用 `pip install memkernel`，PyPI 上的这个名字是别人的项目。
@@ -173,30 +146,15 @@ pip install https://github.com/flufy3d/MemKernel/releases/download/v1.2.1/memker
 **2. 下载两个模型：**
 
 ```bash
-# Linux 和 macOS
 mkdir -p ~/.cache/memkernel/models && cd ~/.cache/memkernel/models
 curl -L -o qwen3-embedding-0.6b-q8_0.gguf https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf
 curl -L -o qwen3-reranker-0.6b-q8_0.gguf https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/main/qwen3-reranker-0.6b-q8_0.gguf
 ```
 
-```powershell
-# Windows
-mkdir "$env:LOCALAPPDATA\memkernel\models" -Force; cd "$env:LOCALAPPDATA\memkernel\models"
-curl.exe -L -o qwen3-embedding-0.6b-q8_0.gguf https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf
-curl.exe -L -o qwen3-reranker-0.6b-q8_0.gguf https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/main/qwen3-reranker-0.6b-q8_0.gguf
-```
-
 **3. 启动服务**，用 dsh 时让它一直开着：
 
 ```bash
-# Linux 和 macOS
 export DEEPSEEK_API_KEY=...
-memkernel serve --provider deepseek
-```
-
-```powershell
-# Windows
-$env:DEEPSEEK_API_KEY = "..."
 memkernel serve --provider deepseek
 ```
 
@@ -213,7 +171,7 @@ dsh plugin --profile web add dsh-memkernel
 ### 使用前要知道
 
 - **哪些内容会发出去**：第 3 步选的模型负责把对话整理成一条条事实，所以会收到你的消息、AI 的回复，以及每轮最多 4000 字符的工具输出（可能包含文件内容）。不想发出去，可以换成本地模型，或把 `maxToolChars` 设为 `0`，不发工具输出。想起来的记忆会作为对话的一部分发给 dsh 用的模型。
-- **速度**：上面的 Windows 和 Linux 安装包用 CPU 运行，记忆多了以后，每条消息可能多等 3 到 4 秒。用 NVIDIA 显卡或 Apple 芯片的 Mac 会快很多。
+- **速度**：上面的安装包用 CPU 运行，记忆多了以后，每条消息可能多等 3 到 4 秒。用 NVIDIA 显卡会快很多。
 - **服务没开时**：dsh 照常能用，只是没有记忆，并在终端里提示一次。
 
 设置项见上面的 [Settings](#settings)。遇到问题请到 [GitHub](https://github.com/flufy3d/MemKernel/issues) 反馈，中文就行。

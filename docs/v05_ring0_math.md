@@ -102,8 +102,8 @@ Outputs: `runs/swebench_cl_pytest19_{nomem,lru_rag,full_context,memkernel}.json`
 
 ## 3. Verification, Latency & Compliance Audits
 
-- Pure-C11 ABI (`build/win/test_capi.exe` MSVC 2022 + CUDA 13.0 & `build/linux/test_capi` GCC + CUDA, `-std=c11 -Wall -Wextra -Werror -Wpedantic`): **PASS** (0 compiler warnings on both platforms, identical byte-for-byte snapshot hash `6fa46dd8ef4b7f389e24f079fefe353fe151774c8c6a66b30a9704a2e60fba0b`).
-- Full Python test suite (`pytest`): **71 passed, 0 failed** on both native Windows (`.venv-win`) and WSL2 Linux.
+- Pure-C11 ABI (`build/linux/test_capi` GCC + CUDA, `-std=c11 -Wall -Wextra -Werror -Wpedantic`): **PASS** (0 compiler warnings, byte-for-byte snapshot hash `6fa46dd8ef4b7f389e24f079fefe353fe151774c8c6a66b30a9704a2e60fba0b`).
+- Full Python test suite (`pytest`): **71 passed, 0 failed** on WSL2 Linux.
 - Architectural elegance audit (`python3 -m memkernel.cli audit`): **`ok: true`**, `total_re_calls = 5 / 15` (`0` in `store.py`, `ops.py`, `session.py`), `core_3file_lines = 1,311 / 2,500`, `0` violations.
 - Cached `Store::read()` CPU latency (`conv-26`, `N=173`): **`1.074 ms/query`** (incl. Python mock callbacks; `< 0.2 ms` pure C++ coarse + Stage-2 selection).
 - Billing audit: **`$0.000000`** direct cost across all runs, **0** billing violations (`100% go-plus`).

@@ -1,6 +1,6 @@
 # Cutting a release
 
-The `build` workflow builds, tests and packages the CPU binaries for Linux x86_64. Pushing a `v*` tag also puts them in a **draft** release. The CUDA archives are built and tested on your own machine and added to the draft by hand. CI builds nothing for Windows, aarch64 or macOS: users there build from source, unless you package a build on such a machine with `scripts/package_release.py` and add it like the CUDA archives.
+The `build` workflow builds, tests and packages the CPU binaries for Linux x86_64. Pushing a `v*` tag also puts them in a **draft** release. The CUDA archives are built and tested on your own machine and added to the draft by hand.
 
 ## 1. Prepare `main`
 
@@ -28,16 +28,7 @@ If GitHub had no free runner ("The job was not acquired by Runner"), choose **Re
 
 ## 3. Add the CUDA archives
 
-Build the tagged commit with CUDA as in the [README](../README.md#1a-native-windows-msvc-2022--cuda--ninja--zero-wsl-dependency), using Python 3.12, and run `pytest` with the real models. Then package the build.
-
-Windows, in the x64 Native Tools Command Prompt:
-
-```bat
-.venv-win\Scripts\python.exe scripts\package_release.py sdk --variant cuda13-sm86_120-py312
-.venv-win\Scripts\python.exe scripts\package_release.py check dist\memkernel-1.2.1-win-x64-cuda13-sm86_120-py312.zip
-```
-
-Linux / WSL2 (needs `patchelf`):
+Build the tagged commit with CUDA as in the [README](../README.md#1-build-from-source-gccclang--cuda--ninja), using Python 3.12, and run `pytest` with the real models. Then package the build (needs `patchelf`):
 
 ```bash
 python3.12 scripts/package_release.py sdk --variant cuda13-sm86_120-py312
@@ -72,9 +63,9 @@ gh release view v1.2.1 --json assets --jq '.assets[].name | select(endswith(".wh
 
 ## What CI does and does not test
 
-CI runs only on Linux x86_64. It runs `test_capi` and `pytest`, then installs the finished wheel in a clean environment, compiles `test_capi.c` against the finished SDK archive, and checks that no binary depends on a build path or an unexpected library.
+CI runs `test_capi` and `pytest`, then installs the finished wheel in a clean environment, compiles `test_capi.c` against the finished SDK archive, and checks that no binary depends on a build path or an unexpected library.
 
-CI has no GGUF models and no real GPU, so the tests that load models skip themselves. Embedding and reranking on CUDA, on Metal and on the CPU have to be checked by hand, and so does everything on Windows, aarch64 and macOS.
+CI has no GGUF models and no real GPU, so the tests that load models skip themselves. Embedding and reranking on CUDA and on the CPU have to be checked by hand.
 
 The build also asks DeepSeek nine questions and checks the replies and its prompt cache, if the repository has a `DEEPSEEK_API_KEY` secret (`gh secret set DEEPSEEK_API_KEY`). Pull requests and tags skip this check.
 
