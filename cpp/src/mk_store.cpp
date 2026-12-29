@@ -3332,6 +3332,7 @@ bool Store::set_cpu_affinity(const std::vector<int32_t> & cpus, int32_t n_thread
 ProfileSections Store::build_profile_sections(int32_t max_user_items, int32_t max_ai_items) const {
     ReadGuard lk(*this);
     struct Row {
+        int32_t src_pri;
         int32_t tier_pri;
         uint16_t useful_hits;
         uint32_t created;
@@ -3354,12 +3355,16 @@ ProfileSections Store::build_profile_sections(int32_t max_user_items, int32_t ma
         const ItemOwner owner = meta_owner(m);
         const ItemTier tier = meta_tier(m);
         if (src == ItemSrc::T || (tier != ItemTier::CORE && tier != ItemTier::DURABLE)) continue;
-        Row r{tier == ItemTier::CORE ? 0 : 1, items_[iid].useful_hits, items_[iid].created, read_item_text_unlocked(uid)};
-        if (owner == ItemOwner::USER) user_core.push_back(std::move(r));
+        const bool by_user = src == ItemSrc::U;
+        Row r{by_user ? 0 : 1, tier == ItemTier::CORE ? 0 : 1, items_[iid].useful_hits, items_[iid].created,
+              (by_user ? "" : "[src=A] ") + read_item_text_unlocked(uid)};
+        // What the assistant said about the user is no fact about the user; reads return it with its source.
+        if (owner == ItemOwner::USER && by_user) user_core.push_back(std::move(r));
         else if (owner == ItemOwner::ASSISTANT) ai_id.push_back(std::move(r));
     }
 
     auto cmp = [](const Row & a, const Row & b) {
+        if (a.src_pri != b.src_pri) return a.src_pri < b.src_pri;
         if (a.tier_pri != b.tier_pri) return a.tier_pri < b.tier_pri;
         if (a.useful_hits != b.useful_hits) return a.useful_hits > b.useful_hits;
         return a.created > b.created;

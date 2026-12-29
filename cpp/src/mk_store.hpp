@@ -313,8 +313,8 @@ struct ReadResult {
 };
 
 struct ProfileSections {
-    std::vector<std::string> user_core;
-    std::vector<std::string> assistant_identity;
+    std::vector<std::string> user_core;           // only what the user said
+    std::vector<std::string> assistant_identity;  // what the assistant said itself starts with "[src=A] "
     std::string style_focus;
 };
 
