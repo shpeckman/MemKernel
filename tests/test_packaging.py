@@ -15,6 +15,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = f"_native{sysconfig.get_config_var('EXT_SUFFIX')}"
+WINDOWS_SUFFIX = ".cp312-win_amd64.pyd"
+WINDOWS_DLLS = ["ggml-base.dll", "ggml-cpu.dll", "ggml.dll", "llama.dll"]
 
 
 # ================================================================== pip and setup.py
@@ -33,10 +35,15 @@ def source(tmp_path):
     return tmp_path / "src"
 
 
-def build(source: Path, kind: str) -> subprocess.CompletedProcess:
+def add_binaries(source: Path, *names: str) -> None:
+    for name in names:
+        (source / "memkernel" / name).write_bytes(b"compiled for this Python")
+
+
+def build(source: Path, kind: str, **variables: str) -> subprocess.CompletedProcess:
     """Runs one hook of the build backend, as pip does. The file name is the last line of the output."""
     code = f"import sys; from setuptools import build_meta as b; print(b.build_{kind}(sys.argv[1]))"
-    env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
+    env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"} | variables
     return subprocess.run([sys.executable, "-c", code, source.parent], cwd=source, env=env, capture_output=True, text=True)
 
 
@@ -46,7 +53,7 @@ def run_without_site(code: str, *args, **kw) -> subprocess.CompletedProcess:
 
 
 def test_wheel_holds_the_compiled_module(source):
-    (source / "memkernel" / NATIVE).write_bytes(b"compiled for this Python")
+    add_binaries(source, NATIVE, *(WINDOWS_DLLS if NATIVE.endswith(".pyd") else []))
     done = build(source, "wheel")
     assert done.returncode == 0, done.stderr
     wheel = source.parent / done.stdout.splitlines()[-1]
@@ -60,6 +67,23 @@ def test_wheel_without_the_compiled_module_is_refused(source):
     done = build(source, "wheel")
     assert done.returncode != 0
     assert "pip does not compile the C++ part" in done.stderr
+    assert list(source.parent.glob("*.whl")) == []
+
+
+def test_windows_wheel_holds_the_libraries_of_the_module(source):
+    add_binaries(source, f"_native{WINDOWS_SUFFIX}", *WINDOWS_DLLS)
+    done = build(source, "wheel", SETUPTOOLS_EXT_SUFFIX=WINDOWS_SUFFIX)
+    assert done.returncode == 0, done.stderr
+    with zipfile.ZipFile(source.parent / done.stdout.splitlines()[-1]) as zf:
+        binaries = {n for n in zf.namelist() if n.endswith((".pyd", ".dll"))}
+    assert binaries == {f"memkernel/{n}" for n in (f"_native{WINDOWS_SUFFIX}", *WINDOWS_DLLS)}
+
+
+def test_windows_wheel_without_the_libraries_is_refused(source):
+    add_binaries(source, f"_native{WINDOWS_SUFFIX}", "ggml.dll")
+    done = build(source, "wheel", SETUPTOOLS_EXT_SUFFIX=WINDOWS_SUFFIX)
+    assert done.returncode != 0
+    assert "llama.dll, ggml-base.dll not found" in done.stderr and "pip install -e ." in done.stderr
     assert list(source.parent.glob("*.whl")) == []
 
 
