@@ -31,6 +31,16 @@ describe('recall', () => {
     expect(shown(model.requests[0])).toContain('The user did not write this block')
   })
 
+  it('marks a superseded memory, in the message and in the tool result', async () => {
+    service.items = [FACT, { ...FACT, text: 'The staging port is 7010.', superseded: true }]
+    const { agent, model } = await harness(service, [toolCall('memory_recall', { query: 'port' }), reply('7443')])
+    await say(await agent('a'), 'Which port?')
+    for (const text of [shown(model.requests[0]), shown(model.requests[1]).split('memory_recall')[1]!]) {
+      expect(text).toContain('- [U] The staging port is 7443.')
+      expect(text).toContain('- [U] (superseded) The staging port is 7010.')
+    }
+  })
+
   it('looks up every new user message and leaves other messages alone', async () => {
     const { agent } = await harness(service)
     const session = await agent('a')

@@ -15,6 +15,7 @@ on:
       - "configs/**"
       - "examples/**"
       - "benchmarks/**"
+      - "integrations/dsh/**"
       - "scripts/package_release.py"
       - "pyproject.toml"
       - "setup.py"
@@ -154,6 +155,22 @@ jobs:
 
       - name: Run pytest
         run: python -m pytest -rs
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.os == 'ubuntu-24.04'
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      # Here and not in dsh-plugin.yml, because the service needs the compiled module.
+      - name: Test the dsh plugin with the real service
+        if: matrix.os == 'ubuntu-24.04'
+        working-directory: integrations/dsh
+        env:
+          MEMKERNEL_PYTHON: python
+        run: |
+          npm ci --ignore-scripts
+          npx vitest run tests/service.spec.ts
 
       # Asks DeepSeek nine questions, so it needs a DEEPSEEK_API_KEY repository secret and is skipped without one.
       # Not for pull requests, whose code must not see the key, nor for tags: an API outage must not block a release.

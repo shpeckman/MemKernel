@@ -227,6 +227,8 @@ npm run typecheck
 npm test
 ```
 
+One test runs the plugin against the real service and is skipped unless `MEMKERNEL_PYTHON` names a Python with NumPy that matches the compiled module of this checkout: `MEMKERNEL_PYTHON=python npm test`.
+
 The end-to-end check runs real dsh and the real service against a fake LLM, in a temporary folder and without API keys. It also needs pnpm and a Python with MemKernel installed:
 
 ```bash
