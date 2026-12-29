@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <sstream>
@@ -755,7 +756,7 @@ Store::Store(const StoreConfig & cfg, ModelProvider provider)
         {"writes", 0}, {"supersedes", 0}, {"merges", 0}, {"evictions", 0},
         {"tx_commits", 0}, {"tx_rollbacks", 0}, {"lock_blocks", 0}, {"compactions", 0},
         {"reads", 0}, {"zero_inject_reads", 0}, {"archived_history", 0},
-        {"targets_unresolved", 0}, {"conflicts_resolved", 0}, {"conflict_check_errors", 0}, {"replacements_refused", 0},
+        {"reembedded", 0}, {"targets_unresolved", 0}, {"conflicts_resolved", 0}, {"conflict_check_errors", 0}, {"replacements_refused", 0},
     };
     check_inv_unlocked();
 }
@@ -768,9 +769,23 @@ const NpyArray & array_of(const std::map<std::string, NpyArray> & arrays, const 
     return it->second;
 }
 
+constexpr int kFormat = 2;  // of store files; those of v1.4.0 name none and count as 1
+
+// Returns a checksum of a text that ignores white space, which tokenizer versions may treat differently.
+uint32_t text_crc(const std::string & text) {
+    std::string solid;
+    std::copy_if(text.begin(), text.end(), std::back_inserter(solid), [](char c) { return c != ' ' && (c < '\t' || c > '\r'); });
+    return crc32_of(solid.data(), solid.size());
+}
+
 json meta_of(const std::map<std::string, NpyArray> & arrays) {
     const auto & data = array_of(arrays, "meta_json").data;
-    return json::parse(data.begin(), data.end());
+    json meta = json::parse(data.begin(), data.end());
+    const int format = meta.value("format", 1);
+    if (format > kFormat) {
+        throw StoreError("the file has store format " + std::to_string(format) + ", which needs a newer version of MemKernel");
+    }
+    return meta;
 }
 
 size_t columns_of(const std::map<std::string, NpyArray> & arrays, const std::string & key) {
@@ -839,6 +854,8 @@ StoreSnapshot Store::snapshot_bytes_unlocked() const {
     s.first_day = first_day_;
     s.tick = tick_;
     s.style_item_id = style_item_id_;
+    s.text_state = text_state_;
+    s.unchecked_load = unchecked_load_;
     s.texts = item_text_;
     s.ent_by_key = ent_by_key_;
     return s;
@@ -849,7 +866,13 @@ void Store::rebuild_derived_unlocked() {
     for (int32_t iid = 0; iid < layout_.M; ++iid) {
         if (items_[iid].status != static_cast<uint8_t>(ItemStatus::ACTIVE)) continue;
         ItemText & t = item_text_[iid];
-        t.text = provider_.detokenize(read_page_tokens_unlocked(items_[iid].head_page));
+        try {
+            t.text = provider_.detokenize(read_page_tokens_unlocked(items_[iid].head_page));
+        } catch (const std::exception & e) {
+            const std::string why = e.what();  // of a Python tokenizer: a traceback that ends with the error
+            throw StoreError("the tokenizer cannot read the stored texts, which may come from another embedding model: " +
+                             why.substr(why.find_last_of('\n') + 1));
+        }
         t.words = split_lex_words(norm_key(t.text));
     }
     ent_by_key_.clear();
@@ -872,6 +895,8 @@ void Store::restore_bytes_unlocked(StoreSnapshot snap) {
     first_day_ = snap.first_day;
     tick_ = snap.tick;
     style_item_id_ = snap.style_item_id;
+    text_state_ = snap.text_state;
+    unchecked_load_ = snap.unchecked_load;
     item_text_ = std::move(snap.texts);
     ent_by_key_ = std::move(snap.ent_by_key);
     mutation_seq_.fetch_add(1, std::memory_order_release);
@@ -2480,6 +2505,8 @@ ReadResult Store::read(
         }
     }
 
+    if (has_valid_idx && !q_clean.empty()) check_vectors(abort_check);
+
     // Run query embedding OUTSIDE store lock so concurrent reads/writes never block during GPU inference
     std::vector<float> qv;
     if (has_valid_idx && !q_clean.empty()) {
@@ -3095,6 +3122,83 @@ ReadResult Store::read(
     return res;
 }
 
+void Store::check_vectors(const std::function<bool()> & abort_check) {
+    struct Row {
+        uint16_t iid;
+        uint32_t created;
+        std::string text;
+        std::vector<int8_t> vec;
+    };
+    std::vector<Row> rows;
+    uint64_t load = 0;
+    {
+        ReadGuard lk(*this);
+        load = unchecked_load_;
+        if (load == 0) return;
+        const size_t dim = static_cast<size_t>(layout_.dim);
+        for (size_t s = 0; s < idx_meta_.size(); ++s) {
+            const uint16_t iid = idx_meta_[s].item_id;
+            if (iid == kNone16) continue;
+            const int8_t * vec = &idx_vecs_[s * dim];
+            rows.push_back({iid, items_[iid].created, item_text_[iid].text, {vec, vec + dim}});
+        }
+    }
+    auto embed = [&](const std::vector<const Row *> & some) {
+        std::vector<std::string> texts;
+        for (const Row * r : some) texts.push_back(r->text);
+        return provider_.embed_docs(texts, layout_.dim, abort_check);
+    };
+    const size_t dim = static_cast<size_t>(layout_.dim);
+    auto fits = [&](const Row & r, const float * fresh) {
+        constexpr double kSameModel = 0.8;  // another precision of a model stays far above, another model far below
+        const double norms = std::sqrt(dot(r.vec.data(), r.vec.data(), dim) * dot(fresh, fresh, dim));
+        return dot(r.vec.data(), fresh, dim) >= kSameModel * norms;
+    };
+
+    // The oldest and the newest text, because the embedder may also have changed in between.
+    std::vector<const Row *> samples;
+    for (const auto & r : rows) if (dot(r.vec.data(), r.vec.data(), dim) > 0.0) samples.push_back(&r);
+    if (samples.empty()) return;
+    const auto [oldest, newest] = std::minmax_element(samples.begin(), samples.end(), [](const Row * a, const Row * b) {
+        return a->created < b->created;
+    });
+    samples = {*oldest, *newest};
+    std::vector<float> fresh = embed(samples);
+    const bool same = fits(*samples[0], &fresh[0]) && fits(*samples[1], &fresh[dim]);
+
+    if (!same) {
+        fresh.clear();
+        constexpr size_t kBatch = 32;
+        for (size_t first = 0; first < rows.size(); first += kBatch) {
+            std::vector<const Row *> batch;
+            for (size_t i = first; i < std::min(rows.size(), first + kBatch); ++i) batch.push_back(&rows[i]);
+            const auto part = embed(batch);
+            fresh.insert(fresh.end(), part.begin(), part.end());
+        }
+    }
+
+    WriteGuard lk(*this);
+    if (unchecked_load_ != load) return;  // another thread was faster, or the store has other content now
+    unchecked_load_ = 0;
+    if (same) {
+        if (text_state_ == Texts::UNCHECKED) text_state_ = Texts::KNOWN;
+        return;
+    }
+    if (text_state_ == Texts::UNCHECKED) text_state_ = Texts::DOUBTFUL;
+    std::vector<int32_t> row_of(items_.size(), -1);
+    for (size_t i = 0; i < rows.size(); ++i) row_of[rows[i].iid] = static_cast<int32_t>(i);
+    int64_t n = 0;
+    for (size_t s = 0; s < idx_meta_.size(); ++s) {
+        const uint16_t iid = idx_meta_[s].item_id;
+        const int32_t i = iid == kNone16 ? -1 : row_of[iid];
+        if (i < 0 || item_text_[iid].text != rows[static_cast<size_t>(i)].text) continue;  // written since
+        quantize_int8(&fresh[static_cast<size_t>(i) * dim], layout_.dim, &idx_vecs_[s * dim], &idx_meta_[s].scale_f16);
+        ++n;
+    }
+    count_events("reembedded", n);
+    mutation_seq_.fetch_add(1, std::memory_order_release);
+}
+
 void Store::touch_hits(const std::vector<uint16_t> & item_ids) {
     if (item_ids.empty()) return;
     WriteGuard lk(*this);
@@ -3186,6 +3290,8 @@ void Store::save(const std::string & npz_path) const {
         cnts = counters_;
     }
     json meta = {
+        {"format", kFormat},
+        {"texts_doubtful", text_state_ == Texts::DOUBTFUL},
         {"name_used", name_used_},
         {"cur_day", cur_day_},
         {"first_day", first_day_},
@@ -3246,6 +3352,11 @@ void Store::save(const std::string & npz_path) const {
         {static_cast<size_t>(layout_.G)},
         edges_.data(), edges_.size() * sizeof(EdgeRec)
     );
+    if (text_state_ == Texts::KNOWN) {
+        std::vector<uint32_t> crcs(items_.size(), 0);
+        for (size_t i = 0; i < items_.size(); ++i) crcs[i] = text_crc(item_text_[i].text);
+        arrays["text_crc"] = make_arr("'<u4'", {crcs.size()}, crcs.data(), crcs.size() * sizeof(uint32_t));
+    }
     arrays["meta_json"] = make_arr(
         "'|u1'", {meta_str.size()},
         meta_str.data(), meta_str.size()
@@ -3312,6 +3423,25 @@ void Store::fill_from(const std::map<std::string, NpyArray> & arrays) {
     }
     verify_invariants_unlocked();
     rebuild_derived_unlocked();
+
+    static std::atomic<uint64_t> n_loads{0};
+    unchecked_load_ = n_loads.fetch_add(1, std::memory_order_relaxed) + 1;
+    text_state_ = meta.value("texts_doubtful", false) ? Texts::DOUBTFUL : Texts::UNCHECKED;
+    if (!arrays.count("text_crc")) return;
+    text_state_ = Texts::KNOWN;
+    std::vector<uint32_t> crcs(items_.size());
+    copy_exact("text_crc", crcs.data(), crcs.size() * sizeof(uint32_t));
+    size_t n_items = 0;
+    size_t n_wrong = 0;
+    for (size_t i = 0; i < items_.size(); ++i) {
+        if (items_[i].status != static_cast<uint8_t>(ItemStatus::ACTIVE)) continue;
+        n_items += 1;
+        n_wrong += text_crc(item_text_[i].text) != crcs[i];
+    }
+    if (n_wrong * 2 > n_items) {
+        throw StoreError("the file was written with another tokenizer, so its texts cannot be read; "
+                         "open it with the embedding model it was written with");
+    }
 }
 
 }  // namespace mk

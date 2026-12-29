@@ -224,3 +224,109 @@ def test_a_file_with_wrong_content_is_refused(saved: Path, what: str):
     with pytest.raises(error, match=message):
         st.load(saved)
     assert st.snapshot_hash() == before
+
+
+# ---------------------------------------------------------------- other models than those that wrote the file
+class ShiftedTokenizer(CharTokenizer):
+    """Has another vocabulary, so it reads stored tokens as other characters."""
+
+    def encode(self, text, *a, **kw):
+        return [i + 1 for i in super().encode(text, *a, **kw)]
+
+    def decode(self, ids, *a, **kw):
+        return super().decode([max(1, int(i)) - 1 for i in ids], *a, **kw)
+
+
+class BrokenTokenizer(CharTokenizer):
+    def decode(self, ids, *a, **kw):
+        raise ValueError("id out of range")
+
+
+class CountingEmbedder(HashEmbedder):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.texts: list[str] = []
+
+    def embed_docs(self, texts, *a, **kw):
+        self.texts += texts
+        return super().embed_docs(texts, *a, **kw)
+
+
+FACTS = [f"Printer {i} stands in room {100 + i} next to the {w}." for i, w in enumerate(
+    "kitchen garage library workshop balcony cellar attic hallway office laboratory".split())]
+
+
+def _facts_file(tmp_path: Path) -> Path:
+    st = MemKernelStore(CharTokenizer(), HashEmbedder(), None)
+    st.write_items(FACTS)
+    st.save(tmp_path / "facts.npz")
+    return tmp_path / "facts.npz"
+
+
+def _found(st: MemKernelStore) -> int:
+    return sum(st.read(f, max_items=1, record_hits=False)[0].text == f for f in FACTS)
+
+
+def test_another_tokenizer_is_refused(tmp_path: Path):
+    path = _facts_file(tmp_path)
+    with pytest.raises(StoreError, match="another tokenizer"):
+        _open(path, tok=ShiftedTokenizer())
+    with pytest.raises(StoreError, match="cannot read the stored texts.*id out of range"):
+        _open(path, tok=BrokenTokenizer())
+    assert _found(_open(path)) == len(FACTS)
+
+
+def test_a_newer_format_is_refused(tmp_path: Path):
+    path = _facts_file(tmp_path)
+    _change(path, lambda arrays, meta: meta.update(format=99))
+    with pytest.raises(StoreError, match="newer version"):
+        _open(path)
+
+
+def test_the_same_embedder_checks_two_texts_once(tmp_path: Path):
+    path, emb = _facts_file(tmp_path), CountingEmbedder()
+    st = _open(path, emb=emb)
+    before = st.snapshot_hash()
+    assert _found(st) == len(FACTS)
+    assert emb.texts == [FACTS[0], FACTS[-1]] and st.snapshot_hash() == before
+
+
+def test_another_embedder_embeds_the_facts_again(tmp_path: Path):
+    path = _facts_file(tmp_path)
+    st = _open(path, emb=HashEmbedder(seed=5))
+    vecs = st.idx_vecs.copy()
+    assert _found(st) == len(FACTS) and st.stats_counters["reembedded"] == len(FACTS)
+    fresh = MemKernelStore(CharTokenizer(), HashEmbedder(seed=5), None)
+    fresh.write_items(FACTS)
+    assert (st.idx_vecs == fresh.idx_vecs).all() and not (st.idx_vecs == vecs).all()
+    st.save(path)
+    again = _open(path, emb=HashEmbedder(seed=5))
+    assert _found(again) == len(FACTS) and again.stats_counters["reembedded"] == len(FACTS)
+
+
+def test_facts_written_before_the_first_read_do_not_hide_old_vectors(tmp_path: Path):
+    st = _open(_facts_file(tmp_path), emb=HashEmbedder(seed=5))
+    st.write_item("The scanner is broken.")
+    assert _found(st) == len(FACTS) and st.stats_counters["reembedded"] == len(FACTS) + 1
+
+
+def test_a_wrong_model_does_not_lock_a_v14_file(tmp_path: Path):
+    """Files of v1.4.0 have no checksums. Garbage texts must not get some, or the right model would be refused."""
+    want, path = EXPECTED["default_128"], tmp_path / "s.npz"
+    wrong = _open(GOLDEN / "default_128.npz", tok=ShiftedTokenizer(), emb=HashEmbedder(seed=5))
+    wrong.save(path)
+    assert _texts(_open(path)) == want["active"]
+    wrong.read("printer")
+    wrong.save(path)
+    right = _open(path)
+    assert right.read("Which printer stands in room 105?")[0].text.startswith("Printer 5 ")
+    right.save(path)
+    assert _texts(_open(path)) == want["active"]
+
+
+def test_a_v14_file_gets_checksums_once_its_vectors_fit(tmp_path: Path):
+    st = _open(GOLDEN / "default_128.npz")
+    st.read("printer")
+    st.save(tmp_path / "s.npz")
+    with pytest.raises(StoreError, match="another tokenizer"):
+        _open(tmp_path / "s.npz", tok=ShiftedTokenizer())

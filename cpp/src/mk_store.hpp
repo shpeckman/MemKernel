@@ -334,6 +334,13 @@ struct ActiveItemInfo {
     int32_t superseded_day = 0;
 };
 
+// What is known about the tokenizer that wrote a store.
+enum class Texts : uint8_t {
+    UNCHECKED,  // the file names no checksums of its texts, as those of v1.4.0
+    KNOWN,      // the texts read as they were written
+    DOUBTFUL,   // the texts did not fit their vectors, so either model may have changed
+};
+
 // The text of one item as reads return it, with its search words.
 struct ItemText {
     std::string text;
@@ -353,6 +360,8 @@ struct StoreSnapshot {
     int32_t first_day = 0;
     uint32_t tick = 0;
     uint16_t style_item_id = kNone16;
+    Texts text_state = Texts::KNOWN;
+    uint64_t unchecked_load = 0;
     std::vector<ItemText> texts;                            // by item id
     std::unordered_map<std::string, uint16_t> ent_by_key;  // norm_key(name) -> entity id
 };
@@ -641,6 +650,9 @@ private:
         std::vector<StagedItem> & items, const std::unordered_set<uint16_t> & protect, Room accepted, const Decide & decide
     );
     void fill_from(const std::map<std::string, NpyArray> & arrays);
+    // Compares the vectors of a loaded file with those of the current embedder, once, and embeds all texts again if they
+    // come from another one.
+    void check_vectors(const std::function<bool()> & abort_check);
     void count_events(const char * counter, int64_t n);
 
     // Internal unlocked methods (caller must hold appropriate lock)
@@ -706,6 +718,8 @@ private:
     int32_t first_day_ = 0;  // the day that stored timestamps count from
     uint32_t tick_ = 0;
     uint16_t style_item_id_ = kNone16;
+    Texts text_state_ = Texts::KNOWN;
+    uint64_t unchecked_load_ = 0;  // names the load whose vectors are not compared yet, 0 for none
 
     // Concurrency & transaction state
     mutable std::shared_mutex rw_mu_;

@@ -106,11 +106,6 @@ std::vector<uint8_t> raw_inflate(const uint8_t * src, size_t comp_len, size_t un
     return out;
 }
 
-uint32_t crc32_of(const std::vector<uint8_t> & data) {
-    const mz_ulong init = mz_crc32(MZ_CRC32_INIT, nullptr, 0);
-    return static_cast<uint32_t>(data.empty() ? init : mz_crc32(init, data.data(), data.size()));
-}
-
 // Reads the numbers of a shape such as "3, 4" or "7,".
 std::vector<size_t> parse_shape(const std::string & text) {
     std::vector<size_t> out;
@@ -129,6 +124,11 @@ std::vector<size_t> parse_shape(const std::string & text) {
 }
 
 }  // namespace
+
+uint32_t crc32_of(const void * data, size_t len) {
+    const mz_ulong init = mz_crc32(MZ_CRC32_INIT, nullptr, 0);
+    return static_cast<uint32_t>(len == 0 ? init : mz_crc32(init, static_cast<const uint8_t *>(data), len));
+}
 
 std::vector<uint8_t> encode_npy(const NpyArray & arr) {
     std::ostringstream oss;
@@ -246,7 +246,7 @@ void write_npz(const std::string & path, const std::map<std::string, NpyArray> &
             fname += ".npy";
         }
         std::vector<uint8_t> raw = encode_npy(kv.second);
-        const uint32_t crc = crc32_of(raw);
+        const uint32_t crc = crc32_of(raw.data(), raw.size());
         std::vector<uint8_t> comp = raw_deflate(raw.data(), raw.size());
         const uint16_t method = 8;  // DEFLATE
 
@@ -473,7 +473,7 @@ std::map<std::string, NpyArray> read_npz(const std::string & path) {
         } else {
             throw std::runtime_error("unsupported ZIP compression method for " + fname);
         }
-        if (crc32_of(raw) != crc) throw std::runtime_error("damaged file, checksum mismatch for " + fname);
+        if (crc32_of(raw.data(), raw.size()) != crc) throw std::runtime_error("damaged file, checksum mismatch for " + fname);
 
         std::string key = fname;
         if (key.size() >= 4 && key.substr(key.size() - 4) == ".npy") {
