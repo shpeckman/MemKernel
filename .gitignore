@@ -32,6 +32,7 @@ data/
 runs/
 .memkernel_cache/
 *.npz
+!tests/golden/*.npz
 *.tmp
 
 # Promo video workspace (local only — never commit)

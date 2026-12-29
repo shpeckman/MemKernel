@@ -1,6 +1,8 @@
 """Tests for MicroBatchUpdater, ToolChannelIngestor [T] isolation, and NightlyConsolidator guards."""
 from __future__ import annotations
 
+import pytest
+
 from memkernel.config import OpsConfig, StoreConfig
 from memkernel.embed import CharTokenizer, HashEmbedder, LexReranker
 from memkernel.llm import MockLLMBackend
@@ -463,3 +465,55 @@ def test_sleep_drops_only_facts_another_one_covers():
     assert _texts(st, False) == sorted([long, other])
     st, rep = _run_sleep([("U", dup), ("T", long)], lambda ids: _sleep_op("DROP", ids[:1]), None)  # user fact, tool duplicate
     assert _texts(st, False) == sorted([long, dup]) and rep["ops_rejected"] == 1
+
+
+# ---------------------------------------------------------------- writes the store refuses
+def _full_store_with_allergies():
+    st = MemKernelStore(CharTokenizer(), HashEmbedder(), LexReranker(), config=StoreConfig(capacity_kb=32))
+    ids = {st.write_item(t, src="U", owner="user", tier="durable", entities=["nuts"])
+           for t in ("User is allergic to nuts.", "User is allergic to peanuts and nuts.")}
+    n = 0
+    while max(used / size for used, size in (st.usage_report()[k] for k in ("pages", "index", "items"))) < 0.985:
+        st.write_item(f"Filler {n} on a topic.", src="U", owner="user", tier="durable", entities=["user"], protect=ids)
+        n += 1
+    return st, sorted(ids)
+
+
+@pytest.mark.parametrize("refused", [{"tier": "buffer"}, {"more": "x " * 3000}], ids=["held_back", "too_long"])
+@pytest.mark.parametrize("op", ["MERGE", "SUPERSEDE", "ADD"])
+def test_a_refused_write_does_not_stop_the_rest_of_its_batch(op, refused):
+    st, ids = _full_store_with_allergies()
+    said = "I am allergic to nuts and peanuts. I moved to Lisbon."
+    more = refused.get("more", "")
+    ops = [_op(op, "User is allergic to nuts and peanuts. " + more, () if op == "ADD" else ids, tier=refused.get("tier", "durable")),
+           _op("ADD", "User moved to Lisbon.")]
+    res, _ = _run_batch(st, ops, [], [said], conflict_check_enabled=False, provenance_check=False)
+    texts = _texts(st, False)
+    assert "User moved to Lisbon." in texts
+    assert [t for t in texts if "allergic" in t] == ["User is allergic to nuts.", "User is allergic to peanuts and nuts."]
+    held_back_add = op == "ADD" and "tier" in refused  # a new BUFFER fact is left out without an error
+    assert res["writes_refused"] == (0 if held_back_add else 1) and res["n_ops"] == 1
+
+
+def test_a_refused_tool_fact_does_not_stop_the_rest_of_its_batch():
+    st = _store()
+
+    def handler(msgs, kw):
+        if kw.get("schema_name") == "memkernel_tool_ops":
+            return {"ops": [{"fact": "Build log: " + "x " * 20000, "entities": ["build"]}, {"fact": "The build passed.", "entities": ["build"]}]}
+        return {"ops": [_op("ADD", "User moved to Lisbon.")]}
+
+    cfg = OpsConfig(residual_audit_enabled=False, conflict_check_enabled=False, provenance_check=False)
+    res = MicroBatchUpdater(MockLLMBackend(handler=handler), cfg).process(st, [Turn(day=1, user="I moved to Lisbon.", tool="The build passed.")])
+    assert _texts(st, False) == ["The build passed.", "User moved to Lisbon."]
+    assert res["writes_refused"] == 1
+
+
+def test_a_failing_embedder_still_ends_the_batch():
+    class Down(HashEmbedder):
+        def embed_docs(self, texts, dim=128):
+            raise RuntimeError("model down")
+
+    st = MemKernelStore(CharTokenizer(), Down(), None, config=StoreConfig(capacity_kb=64, use_reranker=False))
+    with pytest.raises(Exception, match="model down"):  # so that the session keeps the turns and tries again
+        _run_batch(st, [_op("ADD", "User moved to Lisbon.")], [], ["I moved to Lisbon."])

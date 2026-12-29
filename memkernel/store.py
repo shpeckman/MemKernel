@@ -103,30 +103,32 @@ def unpack_meta(meta: int) -> tuple[ItemSrc, ItemOwner, ItemTier]:
     return ItemSrc(meta & 0x3), ItemOwner((meta >> 2) & 0x3), ItemTier((meta >> 4) & 0x3)
 
 
-def as_src(v) -> ItemSrc:
-    if isinstance(v, ItemSrc):
-        return v
+def _as_member(kind: type[IntEnum], v) -> IntEnum:
     if isinstance(v, str):
-        return ItemSrc[v.strip().upper()]
-    return ItemSrc(int(v))
+        name = v.strip().upper()
+        if name not in kind.__members__:
+            known = ", ".join(m.name.lower() if kind is not ItemSrc else m.name for m in kind)
+            raise ValueError(f"unknown {kind.__name__[4:].lower()} {v!r}, use one of: {known}")
+        return kind[name]
+    return kind(int(v))
+
+
+def as_src(v) -> ItemSrc:
+    return _as_member(ItemSrc, v)
 
 
 def as_owner(v) -> ItemOwner:
-    if isinstance(v, ItemOwner):
-        return v
-    if isinstance(v, str):
-        k = v.strip().upper()
-        return ItemOwner[k] if k in ItemOwner.__members__ else ItemOwner.OTHER
-    return ItemOwner(int(v))
+    return _as_member(ItemOwner, v)
 
 
 def as_tier(v) -> ItemTier:
-    if isinstance(v, ItemTier):
-        return v
-    if isinstance(v, str):
-        k = v.strip().upper()
-        return ItemTier[k] if k in ItemTier.__members__ else ItemTier.EVENT
-    return ItemTier(int(v))
+    return _as_member(ItemTier, v)
+
+
+def _strings(name: str, values: Sequence[str]) -> list[str]:
+    if isinstance(values, (str, bytes)):
+        raise TypeError(f"{name} must be a list of strings, not one string")
+    return [str(v) for v in values]
 
 
 # ---------------------------------------------------------------- Layout & ReadHit
@@ -382,7 +384,7 @@ class MemKernelStore:
         try:
             yield self
             self._native.commit_tx()
-        except Exception:
+        except BaseException:  # also Ctrl-C and a closed generator, or the store would stay locked
             self._native.rollback_tx()
             raise
 
@@ -484,7 +486,7 @@ class MemKernelStore:
             src=int(as_src(src)),
             owner=int(as_owner(owner)),
             tier=int(as_tier(tier)),
-            entities=[str(e) for e in entities],
+            entities=_strings("entities", entities),
             parent_event=int(parent_event),
             flags=int(flags),
             index_vec=bool(index_vec),
@@ -505,15 +507,14 @@ class MemKernelStore:
         index_vec: bool = True,
         protect: set[int] = frozenset(),
     ) -> list[int]:
-        """Bulk write_item(): embeds texts in batched passes outside the write lock and passes
-        each precomputed vector straight into write_item_unlocked() so embeddings are computed once."""
+        """Stores many texts at once and returns one id per text, NONE16 for each text that does not fit."""
         return [int(x) for x in self._native.write_items(
-            [str(t) for t in texts],
+            _strings("texts", texts),
             kind=int(ItemKind(kind)),
             src=int(as_src(src)),
             owner=int(as_owner(owner)),
             tier=int(as_tier(tier)),
-            entities=[str(e) for e in entities],
+            entities=_strings("entities", entities),
             parent_event=int(parent_event),
             flags=int(flags),
             index_vec=bool(index_vec),
@@ -538,7 +539,7 @@ class MemKernelStore:
             src=int(as_src(src)),
             owner=int(as_owner(owner)),
             tier=int(as_tier(tier)),
-            entities=[str(e) for e in entities],
+            entities=_strings("entities", entities),
             kind=int(ItemKind(kind)),
             is_merge=bool(is_merge),
         ))
@@ -550,7 +551,7 @@ class MemKernelStore:
         return int(self._native.write_style_focus(str(text)))
 
     def write_tool_output(self, tool_text: str, *, event_label: str = "", entities: Sequence[str] = ()) -> list[int]:
-        return [int(i) for i in self._native.write_tool_output(str(tool_text), str(event_label), [str(e) for e in entities])]
+        return [int(i) for i in self._native.write_tool_output(str(tool_text), str(event_label), _strings("entities", entities))]
 
     # ---------------------------------------------------------------- Retrieval & Profile
     def read(
@@ -625,8 +626,13 @@ class MemKernelStore:
 
     @classmethod
     def from_file(cls, path: Path | str, tokenizer, embedder, reranker=None, **overrides) -> "MemKernelStore":
-        d = np.load(path)
-        meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
+        with np.load(path) as d:
+            meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
+            saved = {"dim": d["idx_vecs"].shape[-1],
+                     "page_tokens": (d["pages"].shape[-1] - PAGE_HEADER_BYTES) // TOKEN_BYTES}
+        for name, value in saved.items():
+            if overrides.setdefault(name, value) != value:
+                raise ValueError(f"{path} was saved with {name}={value}, not {name}={overrides[name]}")
         cfg = StoreConfig(
             capacity_bytes=int(meta["capacity_bytes"]),
             tx_bytes=int(meta["tx_bytes"]),

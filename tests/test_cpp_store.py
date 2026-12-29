@@ -135,7 +135,7 @@ in_write = threading.Event()
 
 class SlowEmbedder(HashEmbedder):
     def embed_names(self, texts):
-        in_write.set()  # the Store write lock is held here
+        in_write.set()  # the transaction below holds the Store write lock here
         time.sleep(0.05)
         return super().embed_names(texts)
 
@@ -168,8 +168,12 @@ for letter, (name, call) in zip("abcdefghijklmnopqrstuvwxyz", calls.items(), str
     person = "Person" + letter * 3  # no digits: names with literals are not embedded
     print(name, flush=True)
     in_write.clear()
-    writer = threading.Thread(target=lambda: st.write_item(
-        f"{person} joined the team.", src="U", owner="user", tier="durable", entities=[person]))
+
+    def write():
+        with st.transaction():
+            st.write_item(f"{person} joined the team.", src="U", owner="user", tier="durable", entities=[person])
+
+    writer = threading.Thread(target=write)
     writer.start()
     assert in_write.wait(10), "the write never reached the embedder"
     call()

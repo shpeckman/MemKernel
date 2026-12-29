@@ -824,7 +824,8 @@ NB_MODULE(_native, m) {
     nb::class_<mk::ToolIngestResult>(m, "ToolIngestResult")
         .def_ro("chunk_ids", &mk::ToolIngestResult::chunk_ids)
         .def_ro("fact_ids", &mk::ToolIngestResult::fact_ids)
-        .def_ro("fabricated_rejected", &mk::ToolIngestResult::fabricated_rejected);
+        .def_ro("fabricated_rejected", &mk::ToolIngestResult::fabricated_rejected)
+        .def_ro("writes_refused", &mk::ToolIngestResult::writes_refused);
 
     nb::class_<mk::MicroBatchResult>(m, "MicroBatchResult")
         .def_ro("per_turn_ids", &mk::MicroBatchResult::per_turn_ids)
@@ -836,6 +837,7 @@ NB_MODULE(_native, m) {
         .def_ro("targets_unresolved", &mk::MicroBatchResult::targets_unresolved)
         .def_ro("conflicts_resolved", &mk::MicroBatchResult::conflicts_resolved)
         .def_ro("replacements_refused", &mk::MicroBatchResult::replacements_refused)
+        .def_ro("writes_refused", &mk::MicroBatchResult::writes_refused)
         .def_ro("parse_ok", &mk::MicroBatchResult::parse_ok);
 
     nb::class_<mk::SleepResult>(m, "SleepResult")

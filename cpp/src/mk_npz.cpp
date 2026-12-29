@@ -106,7 +106,29 @@ std::vector<uint8_t> raw_inflate(const uint8_t * src, size_t comp_len, size_t un
     return out;
 }
 
+// Reads the numbers of a shape such as "3, 4" or "7,".
+std::vector<size_t> parse_shape(const std::string & text) {
+    std::vector<size_t> out;
+    bool in_number = false;
+    for (char c : text) {
+        const bool digit = c >= '0' && c <= '9';
+        if (!digit && c != ' ' && c != ',') throw std::runtime_error("invalid .npy shape: (" + text + ")");
+        if (digit) {
+            if (!in_number) out.push_back(0);
+            if (out.back() > UINT32_MAX) throw std::runtime_error("invalid .npy shape: (" + text + ")");
+            out.back() = out.back() * 10 + static_cast<size_t>(c - '0');
+        }
+        in_number = digit;
+    }
+    return out;
+}
+
 }  // namespace
+
+uint32_t crc32_of(const void * data, size_t len) {
+    const mz_ulong init = mz_crc32(MZ_CRC32_INIT, nullptr, 0);
+    return static_cast<uint32_t>(len == 0 ? init : mz_crc32(init, static_cast<const uint8_t *>(data), len));
+}
 
 std::vector<uint8_t> encode_npy(const NpyArray & arr) {
     std::ostringstream oss;
@@ -175,18 +197,7 @@ NpyArray decode_npy(const uint8_t * buf, size_t len) {
         size_t lp = hdr.find('(', sp);
         size_t rp = (lp != std::string::npos) ? hdr.find(')', lp) : std::string::npos;
         if (lp != std::string::npos && rp != std::string::npos) {
-            std::string inner = hdr.substr(lp + 1, rp - lp - 1);
-            size_t pos = 0;
-            while (pos < inner.size()) {
-                while (pos < inner.size() && (inner[pos] == ' ' || inner[pos] == ',')) ++pos;
-                if (pos >= inner.size()) break;
-                size_t end = pos;
-                while (end < inner.size() && inner[end] >= '0' && inner[end] <= '9') ++end;
-                if (end > pos) {
-                    out.shape.push_back(static_cast<size_t>(std::stoull(inner.substr(pos, end - pos))));
-                }
-                pos = end;
-            }
+            out.shape = parse_shape(hdr.substr(lp + 1, rp - lp - 1));
         }
     }
 
@@ -235,10 +246,7 @@ void write_npz(const std::string & path, const std::map<std::string, NpyArray> &
             fname += ".npy";
         }
         std::vector<uint8_t> raw = encode_npy(kv.second);
-        uint32_t crc = static_cast<uint32_t>(mz_crc32(MZ_CRC32_INIT, nullptr, 0));
-        if (!raw.empty()) {
-            crc = static_cast<uint32_t>(mz_crc32(crc, raw.data(), raw.size()));
-        }
+        const uint32_t crc = crc32_of(raw.data(), raw.size());
         std::vector<uint8_t> comp = raw_deflate(raw.data(), raw.size());
         const uint16_t method = 8;  // DEFLATE
 
@@ -429,6 +437,7 @@ std::map<std::string, NpyArray> read_npz(const std::string & path) {
             throw std::runtime_error("corrupt ZIP central directory entry");
         }
         uint16_t method      = rd_u16(buf.data() + cur + 10);
+        uint32_t crc         = rd_u32(buf.data() + cur + 16);
         uint32_t comp_size   = rd_u32(buf.data() + cur + 20);
         uint32_t uncomp_size = rd_u32(buf.data() + cur + 24);
         uint16_t name_len    = rd_u16(buf.data() + cur + 28);
@@ -453,6 +462,10 @@ std::map<std::string, NpyArray> read_npz(const std::string & path) {
         }
 
         std::vector<uint8_t> raw;
+        constexpr uint32_t kMaxDeflateRatio = 1032;  // no deflate stream grows more than this
+        if (method == 0 ? uncomp_size != comp_size : uncomp_size / kMaxDeflateRatio > comp_size) {
+            throw std::runtime_error("corrupt ZIP entry size for " + fname);
+        }
         if (method == 0) {
             raw.assign(buf.data() + payload_off, buf.data() + payload_off + uncomp_size);
         } else if (method == 8) {
@@ -460,6 +473,7 @@ std::map<std::string, NpyArray> read_npz(const std::string & path) {
         } else {
             throw std::runtime_error("unsupported ZIP compression method for " + fname);
         }
+        if (crc32_of(raw.data(), raw.size()) != crc) throw std::runtime_error("damaged file, checksum mismatch for " + fname);
 
         std::string key = fname;
         if (key.size() >= 4 && key.substr(key.size() - 4) == ".npy") {
