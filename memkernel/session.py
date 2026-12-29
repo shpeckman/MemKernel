@@ -211,6 +211,7 @@ class MemKernelSession:
             nsc.auto_sleep_min_turns = int(self.cfg.auto_sleep_min_turns)
             nsc.auto_sleep_pressure = float(self.cfg.auto_sleep_pressure)
             nsc.auto_sleep_idle_seconds = float(self.cfg.auto_sleep_idle_seconds)
+            nsc.retry_failed_writes = bool(self.cfg.retry_failed_writes)
             nsc.session_id = str(session_id)
             self._native_sess = _N.Session(self.store._native, native_llm, nsc, O._to_native_ops_cfg(oc))
         elif self.cfg.arm == "lru_rag":
@@ -822,6 +823,11 @@ class MemKernelSession:
         )
 
     def save(self, path: Path | str) -> None:
+        """Commits the turns of the window and every pending batch, then writes the store to *path*.
+
+        The recent turns stay in the prompt. If committing fails, the file is still written, the
+        turns stay queued for the next commit, and the commit error is raised.
+        """
         if self._native_sess is not None:
             self._native_sess.save(str(path))
         elif self.store is not None:

@@ -46,7 +46,7 @@ def test_build_llm_client_factory():
     m = build_llm_client(LLMConfig(provider="mock", model="test-m"))
     assert isinstance(m, MockLLMBackend)
     obj, resp = m.chat_json([{"role": "user", "content": "hi"}], "s", {})
-    assert obj is None and resp.model == "test-m"
+    assert obj == {"ops": []} and resp.model == "test-m"  # structured calls get valid, empty JSON
 
     c = build_llm_client(LLMConfig(provider="llama_cpp", base_url="http://127.0.0.1:8080/v1", model="local-model", api_key="EMPTY"))
     assert isinstance(c, OpenAICompatibleClient)

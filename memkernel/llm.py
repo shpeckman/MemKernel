@@ -354,6 +354,8 @@ class MockLLMBackend:
             out = self.queue.pop(0)
         elif self.handler is not None:
             out = self.handler(messages, kwargs)
+        elif kwargs.get("schema_name"):
+            out = {"ops": []}  # a structured call gets valid, empty JSON
         else:
             out = "ok"
         if isinstance(out, LLMResponse):

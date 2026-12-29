@@ -775,8 +775,13 @@ int main(void) {
         CHECK(mk_session_ingest_turn(esess, "svc-err second turn port 54321.", "ok", NULL, 1, false) == MK_OK);
         char err_npz[512];
         temp_path(err_npz, sizeof(err_npz), "session_err.npz");
-        /* save() waits for idle and succeeds even after a background write job failed */
-        CHECK(mk_session_save(esess, err_npz) == MK_OK);
+        /* save() commits the window; when that fails it still writes the file and reports the error */
+        CHECK(mk_session_save(esess, err_npz) == MK_ERR_LLM);
+        {
+            FILE * fp = fopen(err_npz, "rb");
+            CHECK(fp != NULL);
+            if (fp) fclose(fp);
+        }
         CHECK(mk_session_write_error_count(esess) >= 1);
         CHECK(mk_session_last_write_error(esess, &emsg) == MK_OK);
         CHECK(emsg != NULL && strlen(emsg) > 0);

@@ -128,13 +128,16 @@ void Session::worker_loop() {
                     break;
                 }
                 case JobKind::FLUSH: {
-                    if (job.flag1 && !recent_turns_.empty()) {
-                        pending_flush_.insert(pending_flush_.end(), recent_turns_.begin(), recent_turns_.end());
-                        recent_turns_.clear();
-                        pending_seqs_.insert(pending_seqs_.end(), recent_seqs_.begin(), recent_seqs_.end());
-                        recent_seqs_.clear();
-                    }
+                    if (job.flag1) move_window_to_pending();
                     flush_pending_worker(true, job.flag1);
+                    if (job.flush_prom) job.flush_prom->set_value();
+                    break;
+                }
+                case JobKind::COMMIT_FOR_SAVE: {
+                    // Committed turns leave the worker's window, so they are not extracted again when
+                    // they would have been evicted, but stay in the prompt window (clear_window = false).
+                    move_window_to_pending();
+                    flush_pending_worker(true, false);
                     if (job.flush_prom) job.flush_prom->set_value();
                     break;
                 }
@@ -198,6 +201,13 @@ void Session::mark_flushed_through(uint64_t max_seq, bool clear_window) {
     }
 }
 
+void Session::move_window_to_pending() {
+    pending_flush_.insert(pending_flush_.end(), recent_turns_.begin(), recent_turns_.end());
+    recent_turns_.clear();
+    pending_seqs_.insert(pending_seqs_.end(), recent_seqs_.begin(), recent_seqs_.end());
+    recent_seqs_.clear();
+}
+
 void Session::flush_pending_worker(bool force, bool clear_window) {
     if (pending_flush_.empty()) {
         if (clear_window) {
@@ -205,8 +215,10 @@ void Session::flush_pending_worker(bool force, bool clear_window) {
         }
         return;
     }
-    const int32_t chunk = std::max<int32_t>(1, ops_cfg_.evict_chunk);
-    if (!force && static_cast<int32_t>(pending_flush_.size()) < chunk) return;
+    const size_t chunk = static_cast<size_t>(std::max<int32_t>(1, ops_cfg_.evict_chunk));
+    // After a failed commit a new turn tries again only once another chunk has arrived, so an
+    // outage costs one extraction call per chunk instead of one per turn.
+    if (!force && pending_flush_.size() < std::max(chunk, retry_at_)) return;
 
     std::vector<Turn> batch = std::move(pending_flush_);
     pending_flush_.clear();
@@ -219,16 +231,28 @@ void Session::flush_pending_worker(bool force, bool clear_window) {
 
     try {
         if (!updater_.process(*store_, batch, cfg_.session_id, prev_flushed_).parse_ok) {
-            // Not a hard failure for callers, but the facts of this batch are gone: make it visible.
-            record_write_error(std::make_exception_ptr(
-                std::runtime_error("memory extraction returned no valid JSON; batch not stored")));
+            throw ExtractionFormatError("memory extraction returned no valid JSON; batch not stored");
         }
     } catch (...) {
-        std::lock_guard<std::mutex> lk(win_mu_);
-        failed_through_seq_ = std::max(failed_through_seq_, max_seq);
-        trim_live_turns_locked();
+        commit_failures_ += 1;
+        if (cfg_.retry_failed_writes && commit_failures_ < kMaxCommitAttempts) {
+            // Kept in order at the head of the queue; its turns stay in the prompt window meanwhile.
+            batch.insert(batch.end(), pending_flush_.begin(), pending_flush_.end());
+            batch_seqs.insert(batch_seqs.end(), pending_seqs_.begin(), pending_seqs_.end());
+            pending_flush_ = std::move(batch);
+            pending_seqs_ = std::move(batch_seqs);
+            retry_at_ = pending_flush_.size() + chunk;
+        } else {
+            commit_failures_ = 0;
+            retry_at_ = 0;
+            std::lock_guard<std::mutex> lk(win_mu_);
+            failed_through_seq_ = std::max(failed_through_seq_, max_seq);
+            trim_live_turns_locked();
+        }
         throw;
     }
+    commit_failures_ = 0;
+    retry_at_ = 0;
     mark_flushed_through(max_seq, clear_window);
     if (batch.size() > 2) {
         prev_flushed_.assign(batch.end() - 2, batch.end());
@@ -293,56 +317,63 @@ void Session::push_turn_worker(const Turn & t, uint64_t live_seq) {
 }
 
 void Session::exec_ingest_turn(const Job & j) {
+    // A failed day change must not lose the turn that brought it: the day has moved on anyway,
+    // so the turn is queued under it and the error is reported afterwards.
+    std::exception_ptr day_err;
     if (j.day.has_value() && *j.day > cur_day_) {
-        exec_advance_day(*j.day, j.flag1);
+        try {
+            exec_advance_day(*j.day, j.flag1);
+        } catch (...) {
+            day_err = std::current_exception();
+        }
     }
     Turn t{cur_day_, j.user, j.assistant, j.tool, turn_counter_};
     push_turn_worker(t, j.live_seq);
+    if (day_err) std::rethrow_exception(day_err);
+}
+
+void Session::set_day_worker(std::optional<int32_t> next_day) {
+    cur_day_ = next_day.has_value() ? std::max(cur_day_ + 1, *next_day) : (cur_day_ + 1);
+    cur_day_atomic_.store(cur_day_);
+    if (store_) store_->advance_day(cur_day_);
 }
 
 std::optional<SleepResult> Session::exec_advance_day(std::optional<int32_t> next_day, bool consolidate) {
     std::optional<SleepResult> rep;
-    if (consolidate) {
-        rep = exec_sleep_now(false, true);
-    } else {
-        if (!recent_turns_.empty()) {
-            pending_flush_.insert(pending_flush_.end(), recent_turns_.begin(), recent_turns_.end());
-            recent_turns_.clear();
-            pending_seqs_.insert(pending_seqs_.end(), recent_seqs_.begin(), recent_seqs_.end());
-            recent_seqs_.clear();
+    try {
+        if (consolidate) {
+            rep = exec_sleep_now(false, true);
+        } else {
+            move_window_to_pending();
+            flush_pending_worker(false, true);
         }
-        flush_pending_worker(false, true);
+    } catch (...) {
+        set_day_worker(next_day);
+        throw;
     }
-    cur_day_ = next_day.has_value() ? std::max(cur_day_ + 1, *next_day) : (cur_day_ + 1);
-    cur_day_atomic_.store(cur_day_);
-    if (store_) store_->advance_day(cur_day_);
+    set_day_worker(next_day);
     return rep;
 }
 
 SleepResult Session::exec_sleep_now(bool advance_day_after, bool flush_window) {
-    if (flush_window && !recent_turns_.empty()) {
-        pending_flush_.insert(pending_flush_.end(), recent_turns_.begin(), recent_turns_.end());
-        recent_turns_.clear();
-        pending_seqs_.insert(pending_seqs_.end(), recent_seqs_.begin(), recent_seqs_.end());
-        recent_seqs_.clear();
-    }
+    if (flush_window) move_window_to_pending();
     flush_pending_worker(true, flush_window);
     SleepResult rep = sleeper_.sleep(*store_, cur_day_, recent_user_notes_, cfg_.session_id);
     turns_since_sleep_ = 0;
     turns_since_sleep_atomic_.store(0);
-    if (advance_day_after) {
-        cur_day_ += 1;
-        cur_day_atomic_.store(cur_day_);
-        if (store_) store_->advance_day(cur_day_);
-    }
+    if (advance_day_after) set_day_worker(std::nullopt);
     return rep;
 }
 
 SleepResult Session::exec_end_day(std::optional<int32_t> next_day) {
-    SleepResult rep = exec_sleep_now(false, true);
-    cur_day_ = next_day.has_value() ? std::max(cur_day_ + 1, *next_day) : (cur_day_ + 1);
-    cur_day_atomic_.store(cur_day_);
-    if (store_) store_->advance_day(cur_day_);
+    SleepResult rep;
+    try {
+        rep = exec_sleep_now(false, true);
+    } catch (...) {
+        set_day_worker(next_day);
+        throw;
+    }
+    set_day_worker(next_day);
     return rep;
 }
 
@@ -352,7 +383,15 @@ ToolIngestResult Session::exec_ingest_subagent(
     std::optional<int32_t> day
 ) {
     if (day.has_value() && *day > cur_day_) {
-        exec_advance_day(*day, false);
+        try {
+            exec_advance_day(*day, false);
+        } catch (...) {
+            // The day has moved on and the report is still stored; the error shows in drain().
+            auto eptr = std::current_exception();
+            record_write_error(eptr);
+            std::lock_guard<std::mutex> lk(q_mu_);
+            if (!worker_err_) worker_err_ = eptr;
+        }
     }
     Turn t{cur_day_, "Subagent task: " + task, "", report, turn_counter_};
     std::vector<Turn> prior = prev_flushed_;
@@ -859,13 +898,30 @@ ChatResult Session::answer_probe(
 }
 
 void Session::save(const std::string & npz_path) {
-    // Wait for the worker queue to become idle without aborting on a historical worker_err_,
-    // so the store snapshot is consistent and save() remains resilient after earlier failed writes.
+    // Runs after every job queued before it. An earlier failed write (worker_err_) does not stop
+    // the save; that error stays for drain().
+    auto prom = std::make_shared<std::promise<void>>();
+    auto fut = prom->get_future();
+    Job j;
+    j.kind = JobKind::COMMIT_FOR_SAVE;
+    j.flush_prom = prom;
+    {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        queue_.push_back(std::move(j));
+    }
+    q_cv_.notify_one();
+    std::exception_ptr commit_err;
+    try {
+        fut.get();
+    } catch (...) {
+        commit_err = std::current_exception();
+    }
     {
         std::unique_lock<std::mutex> lk(q_mu_);
         idle_cv_.wait(lk, [&]() { return queue_.empty() && !worker_busy_; });
     }
     store_->save(npz_path);
+    if (commit_err) std::rethrow_exception(commit_err);
 }
 
 void Session::load(const std::string & npz_path) {

@@ -282,7 +282,7 @@ class Project:
         before = self.session.write_error_count
         for _, user, assistant in batch:
             self.session.ingest_turn(user, assistant=assistant)
-        self.session.flush()
+        self.session.flush()  # an unusable reply raises ExtractionFormatError, a ValueError
         if self.session.write_error_count > before:
             raise ValueError(self.session.last_write_error)
 
@@ -363,6 +363,7 @@ class MemoryService:
             cfg.session.arm = "memkernel"
             cfg.session.model = cfg.session.model or cfg.llm.model
             cfg.session.window_k = BATCH_TURNS  # a batch is flushed as a whole, see Project._write
+            cfg.session.retry_failed_writes = False  # Project._commit retries batches itself
             if not cfg.session.auto_sleep_enabled:
                 cfg.session.auto_sleep_min_turns = 0
             cfg.session.auto_sleep_enabled = False  # see Project._maybe_sleep
