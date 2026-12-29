@@ -17,7 +17,7 @@ from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
 from . import common as C
 from .config import DocsConfig
-from .docs import Doc, DocsFolder, FactFile, GitError, Repository, mark_code, mentions, read_doc, words
+from .docs import Doc, DocsFolder, FactFile, GitError, Repository, left_out, mark_code, mentions, read_doc, words
 
 FACTS_SYS = """Turn a section of documentation into facts for a search index. Write one fact per line and nothing else.
 - Cover everything a reader could ask about: every type, method, option, default, limit, key, event, error and rule.
@@ -502,12 +502,17 @@ def write_folders(roots: Sequence[str], llm: Any, cfg: DocsConfig, *, model: Opt
                   say: Callable[[str], None] = print) -> FactsReport:
     """Write the missing facts for every indexed doc below `roots`. Finished sections are kept if another one fails."""
     docs: dict[str, Doc] = {}
+    skipped: list[str] = []
     for raw in roots:
         folder = DocsFolder(raw, GIT_SECONDS)
         for path in folder.files():
-            doc, _ = read_doc(path, folder.top)
+            doc, why = read_doc(path, folder.top)
             if doc is not None:
                 docs[doc.id] = doc
+            else:
+                skipped.append(why)
+    if skipped:
+        say(left_out(skipped))
     total = FactsReport()
     with ThreadPoolExecutor(8) as ex:
         jobs = [(d, ex.submit(write_facts, d, llm, cfg, model=model)) for d in docs.values()]

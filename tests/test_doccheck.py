@@ -389,6 +389,13 @@ def test_names_in_a_very_large_source_file_are_found(repo):
     assert not state.outdated and not state.maybe
 
 
+def test_facts_tell_which_files_are_left_out(repo, cfg, tmp_path, monkeypatch, capsys):
+    (repo / "plain.md").write_text("# No frontmatter\n")
+    monkeypatch.setattr(cli, "build_llm_client", lambda _: _llm())
+    assert _cli(tmp_path, cfg, "facts", str(repo)) == 0
+    assert "1 files are not used for answers: sound/plain.md: no title" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("line, want", [
     ("def old_one(a)", True), ("  old_one: float = 0.5", True), ("float old_one = 0.5f;", True),
     ("static void old_one(int a) {", True), ("size_t old_one(int a) const;", True), ("old_one = 3", True),

@@ -13,6 +13,7 @@ from memkernel.docs import DOCS_SYS, PREFIX_SYS, DocIndex, Line, _neutralize, pa
 from memkernel.embed import CharTokenizer, HashEmbedder, LexReranker
 from memkernel.llm import MockLLMBackend
 from memkernel.session import MemKernelSession
+from memkernel.store import MemKernelStore
 from memkernel.webui import WebUIApp
 
 CLIPBOARD = """---
@@ -203,8 +204,13 @@ def test_docs_return_after_an_index_that_was_too_large(folder, monkeypatch):
     path.write_text(CLIPBOARD + "".join(f"## Topic number {i}\ntext\n" for i in range(300)), encoding="utf-8")
     with monkeypatch.context() as m:
         m.setattr(docs_module, "MAX_INDEX_KB", 64)
+        with pytest.warns(UserWarning, match="do not use the docs: 303 doc lines do not fit"):
+            assert docs.read("Clipboard: Copying images").block == ""  # the question itself does not fail
+        m.setattr(docs, "_build", lambda lines: pytest.fail("the same files were indexed again"))
+        assert docs.read("Clipboard: Pasting text").block == ""
+        assert "do not fit an index of 64 KB" in docs.summary()["skipped"][0]
         with pytest.raises(ValueError, match="do not fit"):
-            docs.read("Clipboard: Copying images")
+            _index(folder)  # at the start it is an error
     path.write_text(CLIPBOARD, encoding="utf-8")
     assert "Use write_cmd" in docs.read("Clipboard: Copying images").block
 
@@ -214,6 +220,30 @@ def test_every_line_is_kept_when_there_are_many(folder):
     (folder / "many.md").write_text(f"---\ntitle: Many\ndescription: Many topics.\n---\n{heads}", encoding="utf-8")
     docs = _index(folder)
     assert docs._store is not None and len(docs._owner) == docs.summary()["n_lines"] == 304
+
+
+def test_the_largest_index_is_tried_before_giving_up(folder, monkeypatch):
+    heads = "".join(f"## Topic number {i}\ntext {i}\n" for i in range(300))
+    (folder / "many.md").write_text(f"---\ntitle: Many\ndescription: Many topics.\n---\n{heads}", encoding="utf-8")
+    sizes: list[int] = []
+
+    def store(*args, config):
+        sizes.append(config.capacity_kb)
+        return MemKernelStore(*args, config=config)
+    monkeypatch.setattr(docs_module, "MemKernelStore", store)
+    monkeypatch.setattr(DocIndex, "_complete", staticmethod(lambda s, *_: s.cfg.capacity_kb == 400))
+    monkeypatch.setattr(docs_module, "MAX_INDEX_KB", 400)
+    assert _index(folder).summary()["index_kb"] == 400 and sizes == [228, 400]
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs file permissions")
+def test_a_file_that_becomes_readable_is_picked_up(folder):
+    path = folder / "clipboard.md"
+    path.chmod(0)
+    docs = _index(folder)
+    assert "guide/clipboard.md: PermissionError" in docs.summary()["skipped"] and docs.refresh() is False
+    path.chmod(0o644)
+    assert "Use write_cmd" in docs.read("Clipboard: Copying images").block
 
 
 def test_prompt_is_unchanged_without_docs_or_hits(folder, tmp_path):

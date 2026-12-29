@@ -399,9 +399,19 @@ def read_doc(path: Path, top: Path) -> tuple[Optional[Doc], str]:
     ), ""
 
 
+def left_out(skipped: Sequence[str]) -> str:
+    """Return a line that tells which files are not used for answers, and why."""
+    more = f" and {len(skipped) - 8} more" if len(skipped) > 8 else ""
+    return f"{len(skipped)} files are not used for answers: {', '.join(skipped[:8])}{more}"
+
+
 def _neutralize(text: str) -> str:
     """Defuse tags that could end the `<docs>` block or imitate other prompt blocks."""
     return C._RE_DOCS_TAG.sub("[", C.neutralize_xml(text))
+
+
+class IndexTooLarge(ValueError):
+    """More doc lines than the largest index holds."""
 
 
 class DocIndex:
@@ -419,13 +429,17 @@ class DocIndex:
         self._outdated: dict[str, dict[str, str]] = {}
         self._prefix = ""  # all docs as one block, when they fit
         self._all_tokens = 0  # size of that block, also when it does not fit; 0 if never measured
-        self._stamp: Optional[list[tuple[str, int, int]]] = None
+        self._stamp: Optional[list[tuple[str, int, int, int]]] = None
         self._lock = threading.RLock()
         self._roots = [docs_root(folder) for folder in config.roots]
         self.refresh()
 
     def refresh(self) -> bool:
-        """Re-read the folders if a file was added, changed or removed. Returns whether anything changed."""
+        """Re-read the folders if a file was added, changed or removed. Returns whether anything changed.
+
+        Only the first time a problem raises an error. Later it is a warning, and answers go on with the docs
+        known so far, or without docs if they do not fit the index any more.
+        """
         with self._lock:
             first = self._stamp is None
             try:
@@ -443,7 +457,7 @@ class DocIndex:
                     st = p.stat()
                 except OSError:
                     continue
-                stamp.append((str(p), st.st_mtime_ns, st.st_size))
+                stamp.append((str(p), st.st_mtime_ns, st.st_ctime_ns, st.st_size))  # ctime: also new permissions
             if stamp == self._stamp:
                 return False
             self._scan(found)
@@ -456,10 +470,16 @@ class DocIndex:
             if self._prefix:
                 self._store, self._owner, self._lines = None, {}, {}
             elif lines != self._lines:
-                if not self._update(lines):
-                    self._build(lines)
-                self._lines = lines
-            self._stamp = stamp
+                try:
+                    if not self._update(lines):
+                        self._build(lines)
+                    self._lines = lines
+                except IndexTooLarge as e:
+                    if first:
+                        raise
+                    self.skipped.insert(0, f"all docs: {e}")
+                    warnings.warn(f"answers do not use the docs: {e}", stacklevel=2)
+            self._stamp = stamp  # also after a failure: trying again needs other files
             return True
 
     def _render_all(self) -> str:
@@ -534,8 +554,9 @@ class DocIndex:
         n_lines = sum(map(len, lines.values()))
         if not n_lines:
             return
-        kb = min(MAX_INDEX_KB, max(64, n_lines * 3 // 4))
-        while kb <= MAX_INDEX_KB:
+        kb = 0
+        while kb < MAX_INDEX_KB:
+            kb = min(MAX_INDEX_KB, kb * 2 or max(64, n_lines * 3 // 4))
             store = MemKernelStore(*self._models, config=replace(
                 self._store_cfg, capacity_kb=kb, capacity_bytes=None, tx_bytes=None))
             owner: dict[int, tuple[str, Line]] = {}
@@ -545,8 +566,7 @@ class DocIndex:
             if self._complete(store, owner, lines):
                 self._store, self._owner = store, owner
                 return
-            kb *= 2
-        raise ValueError(f"{n_lines} doc lines do not fit an index of {MAX_INDEX_KB} KB; index fewer folders")
+        raise IndexTooLarge(f"{n_lines} doc lines do not fit an index of {MAX_INDEX_KB} KB; index fewer folders")
 
     def read(self, query: str) -> DocsRead:
         """Return the facts and sections that fit `query`, within the token budgets."""
