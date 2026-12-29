@@ -213,8 +213,8 @@ class WebUIApp:
 
     def sleep_new_day(self) -> dict[str, Any]:
         with self.lock:
+            self.nomem_sess.end_day()  # first: storing the turns below can fail, but the day still ends
             rep = self.mk_sess.end_day()
-            self.nomem_sess.end_day()
             self.last_sleep = rep
             return {"sleep": rep, "state": self.get_state()}
 
@@ -261,6 +261,8 @@ class WebUIApp:
             }
 
     def close(self) -> None:
+        self.mk_sess.close()
+        self.nomem_sess.close()
         if hasattr(self.emb, "close"):
             self.emb.close()
         if self.rr is not None and hasattr(self.rr, "close"):
@@ -285,6 +287,7 @@ HTML_PAGE = r"""<!doctype html>
   select, button { cursor:pointer; }
   button:hover { border-color:var(--accent); }
   button.primary { background:#0284c7; border-color:#0ea5e9; color:#fff; font-weight:600; }
+  .errbar { padding:8px 14px; background:#7f1d1d; color:#fecaca; border-bottom:1px solid var(--bad); font-size:12px; white-space:pre-wrap; }
   .chatlog { flex:1; overflow-y:auto; padding:14px; display:flex; flex-direction:column; gap:12px; }
   .turn { background:var(--panel); border:1px solid #334155; border-radius:10px; padding:12px; }
   .meta { font-size:11px; color:var(--muted); margin-bottom:6px; display:flex; gap:10px; flex-wrap:wrap; }
@@ -331,6 +334,7 @@ HTML_PAGE = r"""<!doctype html>
     <button onclick="doSleep()">Sleep (Next Day)</button>
     <button onclick="doReset()">Reset</button>
   </div>
+  <div id="errBar" class="errbar" role="alert" hidden></div>
   <div id="chatlog" class="chatlog"></div>
   <div class="composer">
     <textarea id="userBox" rows="2" placeholder="Message MemKernel (Enter to send, Shift+Enter for newline)..."></textarea>
@@ -367,6 +371,8 @@ function renderState(st){
   const el = st.elegance || {};
   $("eleganceBadge").textContent = `re.*=${el.re_calls}/${el.max_re_calls} · ${el.core_lines}L`;
   const s = st.session || {};
+  $("errBar").hidden = !s.write_error_count;
+  $("errBar").textContent = `Storing memories failed ${s.write_error_count} times. Last error: ${s.last_write_error}`;
   const u = s.usage || {};
   $("dayLbl").textContent = `Day ${s.day||1} · ${st.capacity_kb}KB · ${Math.round((u.pressure||0)*100)}%`;
   $("byteBox").innerHTML = u.pages ? (
@@ -418,8 +424,11 @@ async function api(path, body){
   return d;
 }
 async function refresh(){ renderState(await api("/api/state")); }
-async function updateOpts(){
-  renderState(await api("/api/options", {
+async function act(request){
+  try { renderState(await request()); } catch(e){ alert(e.message); await refresh(); }
+}
+function updateOpts(){
+  return act(() => api("/api/options", {
     capacity_kb: parseInt($("capSel").value, 10),
     model: $("modelInp").value,
     mode: $("modeSel").value,
@@ -437,8 +446,8 @@ async function sendMsg(){
     renderState(res.state);
   } catch(e){ alert(e.message); } finally { $("sendBtn").disabled = false; }
 }
-async function doSleep(){ renderState((await api("/api/sleep", {})).state); }
-async function doReset(){ renderState(await api("/api/reset", {})); }
+function doSleep(){ return act(async () => (await api("/api/sleep", {})).state); }
+function doReset(){ return act(() => api("/api/reset", {})); }
 $("userBox").addEventListener("keydown", e=>{ if(e.key==="Enter" && !e.shiftKey){ e.preventDefault(); sendMsg(); }});
 refresh();
 </script>
