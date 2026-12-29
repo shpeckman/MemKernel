@@ -2,6 +2,7 @@
 #include "mk_text.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <set>
@@ -77,6 +78,16 @@ CRITICAL RULE: Do NOT merge or delete distinct non-contradicted attributes or di
 const char * const kStyleSys = R"MK(Summarize the user's enduring communication style, coding preferences, and active ongoing focus in ONE concise sentence (under 40 words).
 Rules: stay domain-neutral; do NOT include volatile concrete values such as ports, passwords, versions, or specific dates. If nothing notable, return an empty string.)MK";
 
+namespace {
+
+// Names of the operations each prompt may answer with. The JSON schemas list the same names, but a server in json_object
+// mode does not enforce them.
+constexpr std::array<const char *, 4> kBatchOps = {"ADD", "SUPERSEDE", "MERGE", "NOOP"};
+constexpr std::array<const char *, 1> kAuditOps = {"ADD"};
+constexpr std::array<const char *, 3> kSleepOps = {"SUPERSEDE", "MERGE", "DROP"};
+
+}  // namespace
+
 const json & micro_batch_schema() {
     static const json s = {
         {"type", "object"},
@@ -90,7 +101,7 @@ const json & micro_batch_schema() {
                     {"additionalProperties", false},
                     {"required", {"op", "target_ids", "src", "owner", "tier", "entities", "fact", "turn_indices"}},
                     {"properties", {
-                        {"op", {{"type", "string"}, {"enum", {"ADD", "SUPERSEDE", "MERGE", "NOOP"}}}},
+                        {"op", {{"type", "string"}, {"enum", kBatchOps}}},
                         {"target_ids", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
                         {"src", {{"type", "string"}, {"enum", {"U", "A"}}}},
                         {"owner", {{"type", "string"}, {"enum", {"user", "assistant", "other", "tool"}}}},
@@ -168,7 +179,7 @@ const json & sleep_schema() {
                     {"additionalProperties", false},
                     {"required", {"op", "target_ids", "owner", "tier", "entities", "fact"}},
                     {"properties", {
-                        {"op", {{"type", "string"}, {"enum", {"SUPERSEDE", "MERGE", "DROP"}}}},
+                        {"op", {{"type", "string"}, {"enum", kSleepOps}}},
                         {"target_ids", {{"type", "array"}, {"items", {{"type", "integer"}}}, {"minItems", 1}}},
                         {"owner", {{"type", "string"}, {"enum", {"user", "assistant", "other", "tool"}}}},
                         {"tier", {{"type", "string"}, {"enum", {"core", "durable", "event", "buffer"}}}},
@@ -200,6 +211,15 @@ std::string trim_ascii_ws(const std::string & s) {
 std::string upper_ascii(std::string s) {
     for (char & c : s) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
     return s;
+}
+
+// Returns the name of the operation in upper case, or "" when it is missing or not one of `known`.
+template <size_t N>
+std::string parse_op(const json & op_d, const std::array<const char *, N> & known) {
+    const auto it = op_d.find("op");
+    if (it == op_d.end() || !it->is_string()) return "";
+    std::string op = upper_ascii(trim_ascii_ws(it->get<std::string>()));
+    return std::find(known.begin(), known.end(), op) != known.end() ? op : "";
 }
 
 ItemSrc parse_src(const json & v) {
@@ -1116,8 +1136,12 @@ MicroBatchResult MicroBatchUpdater::process(
     std::vector<NewFact> new_facts;
     for (const auto & op_d : (*obj)["ops"]) {
         if (!op_d.is_object()) continue;
-        std::string op = upper_ascii(op_d.contains("op") ? json_to_string_loose(op_d["op"]) : "NOOP");
+        std::string op = parse_op(op_d, kBatchOps);
         if (op == "NOOP") continue;
+        if (op.empty()) {
+            res.ops_rejected += 1;
+            continue;
+        }
         std::string fact = clean_text(op_d.contains("fact") ? json_to_string_loose(op_d["fact"]) : "");
         if (fact.empty()) continue;
 
@@ -1372,8 +1396,7 @@ MicroBatchResult MicroBatchUpdater::process(
                 if (aobj.has_value() && aobj->contains("ops") && (*aobj)["ops"].is_array()) {
                     for (const auto & op_d : (*aobj)["ops"]) {
                         if (!op_d.is_object()) continue;
-                        std::string op = upper_ascii(op_d.contains("op") ? json_to_string_loose(op_d["op"]) : "NOOP");
-                        if (op != "ADD") continue;
+                        if (parse_op(op_d, kAuditOps).empty()) continue;
                         std::string fact = clean_text(op_d.contains("fact") ? json_to_string_loose(op_d["fact"]) : "");
                         if (fact.empty()) continue;
                         ItemSrc src = op_d.contains("src") ? parse_src(op_d["src"]) : ItemSrc::U;
@@ -1436,8 +1459,8 @@ namespace {
 // or when no store could hold it.
 std::optional<StagedItem> stage_sleep_text(Store & store, const json & op_d, const std::string & ent_name, bool conflict_check) {
     if (!op_d.is_object()) return std::nullopt;
-    const std::string op = upper_ascii(op_d.contains("op") ? json_to_string_loose(op_d["op"]) : "");
-    if (op == "DROP" || (op == "SUPERSEDE" && conflict_check)) return std::nullopt;
+    const std::string op = parse_op(op_d, kSleepOps);
+    if (op.empty() || op == "DROP" || (op == "SUPERSEDE" && conflict_check)) return std::nullopt;
     const std::string fact = clean_text(op_d.contains("fact") ? json_to_string_loose(op_d["fact"]) : "");
     if (fact.empty()) return std::nullopt;
 
@@ -1551,7 +1574,11 @@ SleepResult NightlyConsolidator::sleep(
                 for (size_t oi = 0; oi < ops.size(); ++oi) {
                     const json & op_d = ops[oi];
                     if (!op_d.is_object()) continue;
-                    std::string op = upper_ascii(op_d.contains("op") ? json_to_string_loose(op_d["op"]) : "");
+                    const std::string op = parse_op(op_d, kSleepOps);
+                    if (op.empty()) {
+                        res.ops_rejected += 1;
+                        continue;
+                    }
                     std::vector<uint16_t> tids;
                     if (op_d.contains("target_ids") && op_d["target_ids"].is_array()) {
                         for (const auto & v : op_d["target_ids"]) {

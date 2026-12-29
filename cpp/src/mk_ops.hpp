@@ -69,6 +69,7 @@ struct ToolIngestResult {
 struct MicroBatchResult {
     std::vector<std::vector<uint16_t>> per_turn_ids;
     int32_t n_ops = 0;
+    int32_t ops_rejected = 0;         // entries whose operation has no known name
     int32_t fabricated_rejected = 0;
     int32_t lock_blocked = 0;
     int32_t audit_triggered = 0;

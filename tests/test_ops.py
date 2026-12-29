@@ -425,6 +425,41 @@ def test_sleep_never_lets_tool_output_replace_a_user_rule():
     assert _texts(st, False) == sorted([rule, log])
 
 
+@pytest.mark.parametrize("check", [True, False])
+@pytest.mark.parametrize("op", ["NOOP", "KEEP", "UPDATE", "ADD", "", None, 3])
+def test_sleep_rejects_operations_it_does_not_know(op, check: bool):
+    rule, log = "Rule: the kiln must stay below 1100 degrees.", "Kiln controller reports ready."
+    for facts in ([("U", rule), ("T", log)], [("U", rule), ("U", "The kiln is electric.")]):
+        st, rep = _run_sleep(facts, lambda ids: _sleep_op(op, ids, facts[1][1]), None, conflict_check_enabled=check)
+        assert _texts(st, False) == sorted(text for _, text in facts)
+        assert rep["ops_applied"] == 0 and rep["ops_rejected"] == 1
+
+
+def test_sleep_guards_hold_for_padded_and_lower_case_names():
+    rule, log = "Rule: the kiln must stay below 1100 degrees.", "Kiln controller reports ready."
+    for op in ("SUPERSEDE ", " merge", "Drop\n"):
+        st, rep = _run_sleep([("U", rule), ("T", log)], lambda ids: _sleep_op(op, ids, log), None, conflict_check_enabled=False)
+        assert _texts(st, False) == sorted([rule, log]) and rep["ops_rejected"] == 1, op
+    long, dup = "The kiln in the garage is electric and white.", "The kiln in the garage is electric."
+    st, rep = _run_sleep([("U", long), ("U", dup)], lambda ids: _sleep_op(" drop ", ids[1:]), None)
+    assert _texts(st, False) == [long] and rep["ops_applied"] == 1
+
+
+def test_extraction_stores_nothing_for_operations_it_does_not_know():
+    def run(op):
+        st = _store()
+        ops = [{"op": op, "target_ids": [], "src": "U", "owner": "user", "tier": "core", "entities": ["kiln"],
+                "fact": "User owns a kiln.", "turn_indices": [0]}]
+        llm = MockLLMBackend(handler=lambda msgs, kw: {"ops": ops if kw.get("tag") == "micro_batch" else []})
+        res = MicroBatchUpdater(llm, OpsConfig(conflict_check_enabled=False)).process(st, [Turn(day=1, user="I own a kiln.")])
+        return _texts(st, False), res["n_ops"], res["ops_rejected"]
+
+    for op in ("DELETE", "DROP", "UPDATE", "", None):
+        assert run(op) == ([], 0, 1), op
+    assert run("NOOP") == ([], 0, 0)
+    assert run(" add ") == (["User owns a kiln."], 1, 0)
+
+
 def test_sleep_replacement_needs_a_confirmed_verdict():
     old, new = "The kiln is in the shed and is electric.", "The kiln is in the garage."
     ops = lambda ids: _sleep_op("SUPERSEDE", ids)  # DeepSeek leaves out the fact text; the newer fact is kept as it is

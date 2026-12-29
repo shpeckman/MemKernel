@@ -166,6 +166,7 @@ class MicroBatchUpdater:
         return {
             "per_turn_ids": [[int(x) for x in row] for row in r.per_turn_ids],
             "n_ops": int(r.n_ops),
+            "ops_rejected": int(r.ops_rejected),
             "fabricated_rejected": int(r.fabricated_rejected),
             "lock_blocked": int(r.lock_blocked),
             "audit_triggered": int(r.audit_triggered),
