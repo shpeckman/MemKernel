@@ -1,6 +1,7 @@
-"""What pip builds from the source tree."""
+"""What pip builds from the source tree, and what the release script accepts as a finished package."""
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -75,3 +76,45 @@ def test_import_without_the_compiled_module_says_what_is_missing(source):
     assert done.returncode != 0
     assert "memkernel._native is missing" in done.stderr and "build cpp/" in done.stderr
     assert "circular import" not in done.stderr
+
+
+# ================================================================== scripts/package_release.py
+@pytest.fixture
+def release():
+    if sys.version_info < (3, 11):
+        pytest.skip("the release script needs Python 3.11")
+    spec = importlib.util.spec_from_file_location("package_release", ROOT / "scripts" / "package_release.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+on_linux = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads ELF files")
+
+
+@on_linux
+def test_openmp_runtime_is_shipped_and_not_expected_on_the_system(release, tmp_path, monkeypatch):
+    monkeypatch.setattr(release, "needed", lambda binary: {"a.so": ["libgomp.so.1", "libc.so.6"]}.get(binary.name, []))
+    monkeypatch.setattr(release, "loaded_from", lambda binary, name: Path("/system") / name)
+    monkeypatch.setattr(release, "rpaths", lambda binary: ["$ORIGIN"])
+    monkeypatch.setattr(release, "run", lambda *cmd, **kw: "")
+    assert release.collect([tmp_path / "a.so"], tmp_path, cuda=False) == {"libgomp.so.1": Path("/system/libgomp.so.1")}
+
+    (tmp_path / "a.so").touch()
+    with pytest.raises(SystemExit, match="libgomp.so.1 is not bundled"):
+        release.check_linkage(tmp_path, cuda=False)
+    (tmp_path / "libgomp.so.1").touch()
+    release.check_linkage(tmp_path, cuda=False)
+
+
+@on_linux
+def test_wheel_tag_names_the_newest_glibc_that_a_binary_needs(release, tmp_path, monkeypatch):
+    symbols = {
+        "a.so": "  0x0010:   Name: GLIBC_2.9  Flags: none\n  0x0020:   Name: GLIBC_2.38  Flags: none\n  Name: GLIBCXX_3.4.30",
+        "b.so.1": "  0x0010:   Name: GLIBC_2.4  Flags: none\n",
+    }
+    monkeypatch.setattr(release, "run", lambda *cmd, **kw: symbols[Path(cmd[-1]).name])
+    monkeypatch.setattr(release.platform, "machine", lambda: "x86_64")
+    for name in symbols:
+        (tmp_path / name).touch()
+    assert release.platform_tag(tmp_path) == "manylinux_2_38_x86_64"

@@ -48,9 +48,11 @@ SYSTEM_LIBS = re.compile(
     if WIN else
     r"/usr/lib/.+|/System/Library/.+"
     if MAC else
-    r"(ld-linux-(x86-64|aarch64)|libc|libm|libdl|librt|libpthread|libstdc\+\+|libgcc_s|libgomp)\.so\.\d+",
+    r"(ld-linux-(x86-64|aarch64)|libc|libm|libdl|librt|libpthread|libstdc\+\+|libgcc_s)\.so\.\d+",
     re.IGNORECASE,
 )
+# Compiler runtimes that a system may lack: an asset gets the build machine's copy.
+RUNTIME_LIBS = re.compile(r"libgomp\.so\.\d+")
 CUDA_LIBS = re.compile(r"(cublas|cublasLt|cudart)64_\d+\.dll|nvcuda\.dll|lib(cudart|cublas|cublasLt|cuda)\.so\.\d+", re.IGNORECASE)
 
 
@@ -104,6 +106,27 @@ def macos_target(binary: Path) -> tuple[int, int]:
     return (int(m[1]), int(m[2])) if m else fail(f"{binary.name}: no LC_BUILD_VERSION")
 
 
+def glibc_needed(binary: Path) -> tuple[int, int]:
+    """The oldest glibc that has every symbol version the binary asks for."""
+    found = re.findall(r"\bName: GLIBC_(\d+)\.(\d+)", run("readelf", "-VW", binary))
+    return max(((int(major), int(minor)) for major, minor in found), default=(2, 17))
+
+
+def packaged_binaries(tree: Path) -> list[Path]:
+    pattern = r".+\.(dll|pyd)" if WIN else r".+\.(so|dylib)(\.\d+)*"
+    found = [p for p in sorted(tree.rglob("*")) if p.is_file() and not p.is_symlink() and re.fullmatch(pattern, p.name)]
+    return found or fail(f"no binaries in {tree}")
+
+
+def platform_tag(tree: Path) -> str:
+    """The wheel tag of the oldest system that can load every binary in `tree`."""
+    if WIN:
+        return "win_amd64"
+    if MAC:
+        return "macosx_{}_{}_arm64".format(*max(map(macos_target, packaged_binaries(tree))))
+    return "manylinux_{}_{}_{}".format(*max(map(glibc_needed, packaged_binaries(tree))), platform.machine())
+
+
 def copy_binary(src: Path, dst: Path, *paths: str) -> None:
     """Copy a binary and make it relocatable: drop symbols and look for libraries only in `paths`."""
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -124,8 +147,14 @@ def copy_binary(src: Path, dst: Path, *paths: str) -> None:
         run("patchelf", "--set-rpath", ":".join(paths), dst)
 
 
+def loaded_from(binary: Path, name: str) -> Path:
+    """The file that the loader of this machine uses for the library `name` of `binary`."""
+    m = re.search(rf"^\s*{re.escape(name)} => (/.+) \(0x", run("ldd", binary), re.MULTILINE)
+    return Path(m[1]) if m else fail(f"{binary} needs {name}, which is not installed here")
+
+
 def collect(roots: list[Path], lib_dir: Path, cuda: bool) -> dict[str, Path]:
-    """Every library from `lib_dir` that `roots` need, directly or not: {name used by the linker: file}."""
+    """Every library to ship that `roots` need, directly or not: {name used by the linker: file}."""
     found: dict[str, Path] = {}
     queue = list(roots)
     while queue:
@@ -136,6 +165,9 @@ def collect(roots: list[Path], lib_dir: Path, cuda: bool) -> dict[str, Path]:
                 continue
             if (lib_dir / name).is_file():
                 found[name] = lib_dir / name
+                queue.append(found[name])
+            elif RUNTIME_LIBS.fullmatch(name):
+                found[name] = loaded_from(binary, name)
                 queue.append(found[name])
             elif not (SYSTEM_LIBS.fullmatch(dep) or (cuda and CUDA_LIBS.fullmatch(dep))):
                 fail(f"{binary} needs {dep}, which is neither in {lib_dir} nor an allowed system library")
@@ -179,11 +211,8 @@ def build_wheel(args) -> Path:
         for name, path in collect(roots, args.llama_bin, cuda=False).items():
             copy_binary(path, pkg / name, SELF)
 
-        plat = "win_amd64" if WIN else f"linux_{platform.machine()}"
-        if MAC:
-            plat = "macosx_{}_{}_arm64".format(*macos_target(pkg / native.name))
         tag = f"cp{sys.version_info[0]}{sys.version_info[1]}"
-        tag = f"{tag}-{tag}-{plat}"
+        tag = f"{tag}-{tag}-{platform_tag(pkg)}"
         info = next(tree.glob("*.dist-info"))
         (info / "WHEEL").write_bytes(f"Wheel-Version: 1.0\nGenerator: memkernel-release\nRoot-Is-Purelib: false\nTag: {tag}\n".encode())
 
@@ -257,10 +286,7 @@ def write_checksums(args) -> Path:
 # ---------------------------------------------------------------- checking finished assets
 def check_linkage(tree: Path, cuda: bool) -> None:
     """Every library a packaged binary needs is in the package or an allowed system library."""
-    pattern = r".+\.(dll|pyd)" if WIN else r".+\.(so|dylib)(\.\d+)*"
-    binaries = [p for p in sorted(tree.rglob("*")) if p.is_file() and not p.is_symlink() and re.fullmatch(pattern, p.name)]
-    if not binaries:
-        fail(f"no binaries in {tree}")
+    binaries = packaged_binaries(tree)
     for binary in binaries:
         paths = rpaths(binary)
         if any(not (p == SELF or p.startswith(SELF + "/")) for p in paths):
@@ -296,8 +322,8 @@ def check_wheel(wheel: Path, tmp: Path) -> None:
     with zipfile.ZipFile(wheel) as zf:
         zf.extractall(tmp / "tree")
     check_linkage(tmp / "tree", cuda=False)
-    if MAC and "macosx_{}_{}_arm64".format(*macos_target(next(tmp.glob("tree/memkernel/_native*")))) not in wheel.name:
-        fail(f"{wheel.name}: platform tag does not match the deployment target")
+    if not wheel.name.endswith(f"-{(tag := platform_tag(tmp / 'tree'))}.whl"):
+        fail(f"{wheel.name}: the binaries need the platform tag {tag}")
 
     run(sys.executable, "-m", "venv", tmp / "venv")
     bin_dir = tmp / "venv" / ("Scripts" if WIN else "bin")
