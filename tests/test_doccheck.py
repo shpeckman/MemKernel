@@ -317,6 +317,38 @@ def test_names_of_a_section_without_facts_are_missing(repo, cfg):
     assert "Player#volume" in _index(repo, cfg).read("Player: Volume").block  # answers use its text
 
 
+@pytest.mark.parametrize("first", ["empty", "unknown code", "gap replies cut off"])
+def test_a_section_without_usable_facts_is_asked_again(repo, cfg, tmp_path, monkeypatch, capsys, first):
+    def bad(msgs, kw):
+        if first == "gap replies cut off":
+            gap = "not covered yet" in msgs[-1]["content"]
+            return LLMResponse(content="- The player makes some noise.", model="m", finish_reason="length" if gap else "stop")
+        return "" if first == "empty" else "- `Player#rewind_all` goes back to the start."
+    llm = MockLLMBackend(handler=bad)
+    monkeypatch.setattr(cli, "build_llm_client", lambda _: llm)
+    if first == "gap replies cut off":
+        with pytest.raises(RuntimeError, match="cut off; split them: Seeking, Volume"):
+            _cli(tmp_path, cfg, "facts", str(repo))
+    else:
+        assert _cli(tmp_path, cfg, "facts", str(repo)) == 0
+    assert _cli(tmp_path, cfg, "check", str(repo)) == 1
+    llm = _llm()
+    assert _cli(tmp_path, cfg, "facts", str(repo)) == 0 and len(llm.calls) == 2
+    # Without facts there is nothing to add to, so the whole section is asked for.
+    assert all(("not covered yet" in c["messages"][-1]["content"]) == (first == "gap replies cut off") for c in llm.calls)
+    assert _cli(tmp_path, cfg, "check", str(repo)) == 0, capsys.readouterr().out
+    assert _cli(tmp_path, cfg, "facts", str(repo)) == 0 and len(llm.calls) == 2
+
+
+def test_a_section_whose_names_others_cover_is_finished(repo, cfg):
+    (repo / "guide.md").write_text(DOC + "\n## See also\nMore on `Player#volume` above.\n")
+    ok = _llm()
+    llm = MockLLMBackend(handler=lambda m, k: "NONE" if 'section "See also"' in m[-1]["content"] else ok.chat(m).content)
+    assert write_facts(_doc(repo), llm, cfg).n_sections == 3
+    n_calls = len(llm.calls)
+    assert write_facts(_doc(repo), llm, cfg).n_sections == 0 and len(llm.calls) == n_calls
+
+
 def test_a_name_that_many_sections_miss_counts_once(repo):
     text = "---\ntitle: T\ndescription: D.\n---\n" + "".join(f"## Part {i}\nCall `fetch_rows`.\n" for i in range(10))
     (repo / "guide.md").write_text(text)

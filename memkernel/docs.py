@@ -98,7 +98,7 @@ class FactFile:
 
     facts: dict[str, list[str]] = field(default_factory=dict)  # empty for a section that states none
     outdated: dict[str, str] = field(default_factory=dict)  # name -> what happened to it
-    unfinished: list[str] = field(default_factory=list)  # keys of sections not yet asked again for what is missing
+    unfinished: list[str] = field(default_factory=list)  # keys of sections to ask again for what is missing
 
     @staticmethod
     def path(folder: str, doc_id: str) -> Path:

@@ -109,20 +109,27 @@ class FactsReport:
 def write_facts(doc: Doc, llm: Any, cfg: DocsConfig, *, model: Optional[str] = None) -> FactsReport:
     """Write facts for the sections of `doc` that have none yet, and forget those of text that is gone.
 
-    What is finished is kept if this fails. A section whose reply was cut off does not stop the others.
+    What is finished is kept if this fails. A section whose reply was cut off does not stop the others. One that got
+    no facts is asked again next time, unless all it names is in the facts of other sections.
     """
     rep, known, stored = FactsReport(), FactFile.of(cfg.facts_dir, doc), FactFile.load(cfg.facts_dir, doc.id)
     keys = doc.fact_sections()
     known.facts = {k: f for k, f in known.facts.items() if k in keys}
-    new = [k for k in keys if k not in known.facts]
+    new = [k for k in keys if k not in known.facts or (k in known.unfinished and not known.facts[k])]
     todo = [k for k in keys if k in new or k in known.unfinished]
-    known.unfinished = [k for k in todo if k not in new]
-    cut_off: list[str] = []
+    known.unfinished = [k for k in todo if k in known.facts]
+    cut_off: dict[str, str] = {}  # key -> heading, of sections whose last reply was cut off
     rep.n_sections = len(todo)
     allowed = {w.lower() for w in words("\n".join([doc.name, doc.title, doc.description, *(t for _, t in doc.sections)]))}
 
-    def ask(heading: str, text: str, more: str = "") -> Optional[list[str]]:
+    def missing_names() -> dict[str, list[str]]:
+        """Return the names that no fact of the doc mentions, for each unfinished section that has some."""
+        all_facts = [f for fs in known.facts.values() for f in fs]
+        return {k: names for k in known.unfinished if (names := _lacking(keys[k][1], all_facts))}
+
+    def ask(key: str, more: str = "") -> Optional[list[str]]:
         """Return the facts of the reply, or None if it was cut off."""
+        heading, text = keys[key]
         r = llm.chat(
             [{"role": "system", "content": FACTS_SYS},
              {"role": "user", "content": f'File {doc.name}, document "{doc.title}", section "{heading or "introduction"}":\n\n{text}{more}'}],
@@ -131,8 +138,9 @@ def write_facts(doc: Doc, llm: Any, cfg: DocsConfig, *, model: Optional[str] = N
         rep.prompt_tokens += r.prompt_tokens
         rep.completion_tokens += r.completion_tokens
         if r.finish_reason == "length":
-            cut_off.append(heading or "(introduction)")
+            cut_off[key] = heading or "(introduction)"
             return None
+        cut_off.pop(key, None)
         facts = []
         for ln in r.content.splitlines():
             fact = C.clean_text(ln.strip().removeprefix("- "))
@@ -144,27 +152,25 @@ def write_facts(doc: Doc, llm: Any, cfg: DocsConfig, *, model: Optional[str] = N
 
     try:
         for key in new:
-            if (got := ask(*keys[key])) is not None:
+            if (got := ask(key)) is not None:
                 known.facts[key] = got
-                known.unfinished.append(key)
+                known.unfinished = [k for k in todo if k in known.unfinished or k == key]
         for _ in range(GAP_ROUNDS):
-            all_facts = [f for fs in known.facts.values() for f in fs]
-            gaps = [(k, *keys[k], m) for k in known.unfinished if (m := _lacking(keys[k][1], all_facts))]
-            for key, heading, text, missing in gaps:
+            for key, missing in missing_names().items():
                 got = known.facts[key]
-                got += [f for f in ask(heading, text, (
+                got += [f for f in ask(key, (
                     "\n\n---\nFacts already written:\n" + "\n".join(got) + "\n\n---\nThese are not covered yet: "
                     + ", ".join(f"`{m}`" for m in missing)
                     + "\nWrite only the additional facts needed to cover them, several per fact where they belong together. "
                     "Skip names that are only made up for an example. Write NONE if nothing is left."
                 )) or () if f not in got]
-        known.unfinished = []
+        known.unfinished = [k for k in missing_names() if k in cut_off or not known.facts[k]]
     finally:
         rep.n_facts = sum(len(known.facts.get(k, ())) for k in todo)
         if known != stored:
             known.save(cfg.facts_dir, doc)
     if cut_off:
-        raise RuntimeError(f"{doc.name}: the facts of these sections were cut off; split them: {', '.join(dict.fromkeys(cut_off))}")
+        raise RuntimeError(f"{doc.name}: the facts of these sections were cut off; split them: {', '.join(dict.fromkeys(cut_off.values()))}")
     return rep
 
 
