@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import difflib
 import json
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
+from itertools import chain
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
 from . import common as C
 from .config import DocsConfig
-from .docs import Doc, FactFile, _git, _markdown_files, mark_code, mentions, read_doc, repository, split_sections, words
+from .docs import Doc, DocsFolder, FactFile, GitError, Repository, mark_code, mentions, read_doc, words
 
 FACTS_SYS = """Turn a section of documentation into facts for a search index. Write one fact per line and nothing else.
 - Cover everything a reader could ask about: every type, method, option, default, limit, key, event, error and rule.
@@ -25,12 +27,15 @@ FACTS_SYS = """Turn a section of documentation into facts for a search index. Wr
 GAP_ROUNDS = 2
 NOT_SOURCE = (".md", ".markdown", ".rst", ".adoc", ".txt", ".html", ".lock", ".svg", ".cast")
 HISTORY_DOCS = ("changelog", "license", "history", "news", "releases")
+HISTORY_FORMATS = ("", ".json", ".log", ".old", ".toml", ".xml", ".yaml", ".yml")  # with another ending, such a name stands for code
 DEFINING = frozenset(
     "def fun func function fn class struct module enum record macro alias annotation lib type interface trait "
     "property getter setter union namespace typedef".split()
 )
 DATA = (".yml", ".yaml", ".json", ".toml", ".sh", ".fish", ".ps1", ".bat", ".cfg", ".ini")  # their keys are no API
-MAX_SOURCE_BYTES = 2_000_000
+MAX_UNTRACKED_BYTES = 2_000_000  # a larger file that git does not track is no source code
+GIT_SECONDS = 600.0  # for one git call: a search through a long history takes minutes
+SOURCE_PATHS = ("--", ".", *(f":(exclude,icase,glob)**/*{s}" for s in NOT_SOURCE))  # `_is_source` decides on the rest
 
 
 # ---------------------------------------------------------------- What a text names
@@ -170,50 +175,124 @@ class DocState:
     unknown: str = ""  # why the check could not run
 
 
+def _is_source(path: str) -> bool:
+    """Whether the file at `path` holds code, so neither a doc nor a record of what the code once had."""
+    name = Path(path.lower())
+    return not name.name.endswith(NOT_SOURCE) and not (name.name.startswith(HISTORY_DOCS) and name.suffix in HISTORY_FORMATS)
+
+
+def _changes(diff: Iterable[str], wanted: Callable[[str], bool] = _is_source) -> Iterator[tuple[str, str, str]]:
+    """Yield (file, "+" or "-", text) for each changed line in the lines of a diff, of the files that are `wanted`."""
+    path, head, take = "", False, False
+    for ln in diff:
+        if ln.startswith("diff --git "):
+            path, head = "", True
+        elif ln.startswith("@@"):
+            if head:
+                head, take = False, wanted(path)
+        elif head:
+            if ln[:4] in ("--- ", "+++ ") and ln[4:] != "/dev/null":
+                path = ln[4:].strip('"\t')[2:]
+        elif take and ln[:1] in ("+", "-"):
+            yield path, ln[0], ln[1:]
+
+
+def _commits(log: Iterable[str]) -> Iterator[tuple[str, list[str]]]:
+    """Yield each commit of a log whose commits start with a NUL character, with the lines of its diff."""
+    commit, diff = "", []
+    for ln in log:
+        if ln[:1] == "\0":
+            if commit:
+                yield commit, diff
+            commit, diff = ln[1:], []
+        else:
+            diff.append(ln)
+    if commit:
+        yield commit, diff
+
+
+@dataclass
+class _Removal:
+    """How a name left the code."""
+
+    commit: str  # "" for changes that are not committed yet
+    now: str  # a similar name that came at the same time, or ""
+    defined: bool  # whether the code defined the name, not only used it
+
+
 class SourceCheck:
     """Compares docs with the code of one git repository, as it is on disk."""
 
     def __init__(self, top: Path):
         self.top = top
-        self.unknown = ""
-        if not _git(top, "rev-parse", "HEAD").strip():
-            self.unknown = "not a git repository with commits"
-        elif _git(top, "rev-parse", "--is-shallow-repository").strip() == "true":
-            self.unknown = "shallow clone, the history is missing"
-        self._only_source = ["--", ".", *(f":(exclude,glob)**/*{s}" for s in NOT_SOURCE),
-                             *(f":(exclude,icase,glob)**/{s}*" for s in HISTORY_DOCS)]
         self._names: set[str] = set()
-        self._removed: dict[str, Optional[tuple[str, str, bool]]] = {}
+        self._removed: dict[str, Optional[_Removal]] = {}  # None: the code never had it, or still has it
         self._diffs: dict[str, dict[str, set[str]]] = {}
-        if self.unknown:
-            return
-        for name in _git(top, "ls-files", "-coz", "--exclude-standard").split("\0"):
-            path = top / name
-            if not name or name.lower().endswith(NOT_SOURCE) or path.name.lower().startswith(HISTORY_DOCS):
-                continue
-            try:
-                if path.is_file() and path.stat().st_size <= MAX_SOURCE_BYTES and b"\0" not in (raw := path.read_bytes()):
-                    self._names.update(words(raw.decode("utf-8", "replace")))
-            except OSError:
-                continue
-            self._names.update(words(name))
+        self._gone_docs: Optional[dict[str, list[str]]] = None
+        self._told: dict[tuple[str, ...], str] = {}  # what git said about commits
+        self._failed = ""  # why the search for removed names did not end
+        try:
+            self.unknown = self._open()
+        except GitError as e:
+            self.unknown = str(e)
+
+    def _open(self) -> str:
+        """Read all names in the code. Returns why docs cannot be checked, or ""."""
+        repo = Repository.around(self.top, GIT_SECONDS)
+        head = repo.head() if repo else ""
+        if repo is None or not head:
+            return "not a git repository with commits"
+        if repo.shallow:
+            return "shallow clone, the history is missing"
+        if repo.partial:
+            return "partial clone, the history has no file contents"
+        if any(entry.startswith("S ") for entry in repo.git("ls-files", "-ctz").split("\0")):
+            return "sparse checkout, some files are not on disk"
+        self._repo, self._head = repo, head
+        self._docs = {p for p in repo.git("ls-tree", "-rz", "--name-only", head).split("\0") if p.lower().endswith(".md")}
+        self._edited = set(repo.git("diff", "--ignore-submodules=all", "--name-only", "--no-renames", "-z", head, "--", "*.md").split("\0"))
+        for limit, kind in ((None, ("-c",)), (MAX_UNTRACKED_BYTES, ("-o", "--exclude-standard"))):
+            for name in repo.git("ls-files", "-z", *kind).split("\0"):
+                if name and _is_source(name):
+                    self._names.update(words(name))
+                    self._names.update(self._read_names(self.top / name, limit))
+        return ""
+
+    @staticmethod
+    def _read_names(path: Path, limit: Optional[int]) -> list[str]:
+        try:
+            if not path.is_file() or (limit is not None and path.stat().st_size > limit):
+                return []
+            raw = path.read_bytes()
+        except OSError:
+            return []
+        return words(raw.decode("utf-8", "replace")) if b"\0" not in raw[:8000] else []  # as git tells binary files
 
     def check(self, path: Path) -> DocState:
         """Return what in the doc at `path` no longer fits the code."""
         if self.unknown:
             return DocState(unknown=self.unknown)
-        state, text = DocState(), path.read_text(encoding="utf-8", errors="replace")
-        where = self._used_names(text)
+        try:
+            return self._check(path)
+        except GitError as e:
+            return DocState(unknown=str(e))
+        except OSError as e:
+            return DocState(unknown=f"cannot read the doc: {e.strerror or e}")
+
+    def _check(self, path: Path) -> DocState:
+        state, where = DocState(), self._used_names(_read_text(path))
+        self.search([path])
         gone = [n for n in where if n not in self._names]
-        with ThreadPoolExecutor(8) as ex:
-            found = list(ex.map(lambda n: self._removal(n, path), gone))
-        for n, r in zip(gone, found):
-            if r:
-                (state.outdated if r[2] else state.maybe).append(Outdated(n, where[n], r[0], r[1]))
+        if any(n not in self._removed for n in gone):
+            state.unknown = self._failed
+        removed = {n: r for n in gone if (r := self._removed.get(n))}
         rel = path.relative_to(self.top).as_posix()
-        base = _git(self.top, "log", "-1", "--format=%H", "--", rel).strip()
-        if base and not _git(self.top, "status", "--porcelain", "--", rel).strip():
-            changed = self._changed_definitions(base)
+        written = self._written(self._committed_path(rel), set(removed)) if removed else {}
+        for n, r in removed.items():
+            if why := self._why(r, written.get(n, "")):
+                (state.outdated if r.defined else state.maybe).append(Outdated(n, where[n], why, r.now))
+        if rel in self._docs and rel not in self._edited:
+            changed = self._changed_definitions(self._log("-1", self._head, "--", f":(literal){rel}"))
             state.changed = [f"{n} ({', '.join(sorted(changed[n]))})" for n in where if n in changed]
         return state
 
@@ -230,65 +309,120 @@ class SourceCheck:
                     out.setdefault(w, n)
         return out
 
-    def _removal(self, name: str, doc: Path) -> Optional[tuple[str, str, bool]]:
-        """Return why `name` is gone, what may replace it and whether it was defined, or None if the code never had it."""
-        if name not in self._removed:
-            self._removed[name] = self._find_removal(name)
-        got = self._removed[name]
-        if got is None:
-            return None
-        commit = got[0]
-        rel = doc.relative_to(self.top).as_posix()
-        written = _git(self.top, "log", "--format=%H", f"-S{name}", "--", rel).split()
+    def _log(self, *args: str) -> str:
+        """Return the hash of the newest commit that fits, or ""."""
+        return self._repo.git("log", "--format=%H", *args).strip()
+
+    def _tell(self, *args: str, no: Sequence[int] = ()) -> str:
+        """Return what git says about commits. It never changes, so it is asked once."""
+        if args not in self._told:
+            self._told[args] = self._repo.git(*args, no=no).strip()
+        return self._told[args]
+
+    def _why(self, removal: _Removal, written: str) -> str:
+        """Return how a name left the code, or "" if the doc took it up only after that, in the commit `written`."""
         if not written:
-            return None  # new in the doc, so written about code that was already gone
-        if commit and (written[0] == commit or not self._is_before(written[0], commit)):
-            return None  # the doc took the name up after the removal: on purpose, or another thing
-        if not commit:
-            return "is removed by uncommitted changes", got[1], got[2]
-        return "was removed in " + _git(self.top, "log", "-1", "--format=%h (%as, %s)", commit).strip(), got[1], got[2]
+            return ""  # new in the doc, so written about code that was already gone
+        if not removal.commit:
+            return "is removed by uncommitted changes"
+        if written == removal.commit or self._tell("merge-base", written, removal.commit, no=(1,)) != written:
+            return ""  # on purpose, or about another thing
+        return "was removed in " + self._tell("show", "-s", "--format=%h (%as, %s)", removal.commit)
 
-    def _find_removal(self, name: str) -> Optional[tuple[str, str, bool]]:
-        commit = ""
-        if _git(self.top, "grep", "-lw", "-e", name, "HEAD", *self._only_source).strip():
-            diff = _git(self.top, "diff", "-U0", "HEAD", *self._only_source).splitlines()
-        else:
-            commit = _git(self.top, "log", "-1", "--format=%H", "--pickaxe-regex", f"-S\\b{name}\\b", *self._only_source).strip()
-            if not commit:
-                return None
-            diff = _git(self.top, "show", "--format=", "-U0", commit, *self._only_source).splitlines()
-        defined, file = False, ""
-        for ln in diff:
-            if ln.startswith("--- "):
-                file = ln[6:]
-            elif ln[:1] == "-" and not file.endswith(DATA):
-                defined = defined or _defines(ln[1:], name)
-        added = {w for ln in diff if ln[:1] == "+" and ln[:3] != "+++" for w in _defined(ln[1:])}
-        return commit, next(iter(difflib.get_close_matches(name, sorted(added & self._names), 1, 0.6)), ""), defined
+    def _written(self, rel: str, names: set[str]) -> dict[str, str]:
+        """Return the last commit that changed how often the doc at `rel`, or where it was before, has each name."""
+        out: dict[str, str] = {}
+        log = self._repo.lines("log", "--format=%x00%H", "-p", "-U0", "--follow", self._head, "--", f":(literal){rel}")
+        for commit, diff in _commits(log):
+            more: Counter[str] = Counter()
+            for _, sign, text in _changes(diff, lambda _: True):
+                for n in names:
+                    if n in text:
+                        more[n] += text.count(n) if sign == "+" else -text.count(n)
+            found = {n for n, k in more.items() if k}
+            out.update(dict.fromkeys(found, commit))
+            names = names - found
+            if not names:
+                break
+        return out
 
-    def _is_before(self, a: str, b: str) -> bool:
-        return _git(self.top, "merge-base", a, b).strip() == a
+    def _committed_path(self, rel: str) -> str:
+        """Return the path of a doc in the last commit. It differs from `rel` if the doc was moved since."""
+        if rel in self._docs:
+            return rel
+        if self._gone_docs is None:
+            self._gone_docs = {p: self._repo.git("cat-file", "blob", f"{self._head}:{p}").splitlines()
+                               for p in sorted(self._docs) if not (self.top / p).is_file()}
+        found, share = rel, 0.5
+        alike = difflib.SequenceMatcher(None, [], _read_text(self.top / rel).splitlines(), False)
+        for p, old in self._gone_docs.items():
+            alike.set_seq1(old)
+            if alike.real_quick_ratio() > share and alike.quick_ratio() > share and alike.ratio() > share:
+                found, share = p, alike.ratio()
+        return found
+
+    def search(self, docs: Iterable[Path]) -> None:
+        """Look up how the names that `docs` use left the code. For many docs at once it takes as long as for one."""
+        used: set[str] = set()
+        for path in docs:
+            try:
+                used.update(self._used_names(_read_text(path)))
+            except OSError:
+                continue  # `check` tells
+        names = used - self._names - self._removed.keys()
+        if self.unknown or self._failed or not names:
+            return
+        try:
+            self._search_history(names)
+        except GitError as e:
+            self._failed = str(e)
+
+    def _search_history(self, names: set[str]) -> None:
+        """Find the last change that left less of each name in the code. Names it never had stay without a removal."""
+        uncommitted = self._repo.diff(self._head, *SOURCE_PATHS).split("\n")
+        log = self._repo.lines("log", "--format=%x00%H", "-p", "-U0", "--no-renames", self._head, *SOURCE_PATHS)
+        for commit, diff in chain([("", uncommitted)], _commits(log)):
+            if names.isdisjoint(words("\n".join(diff))):
+                continue
+            changes, left = list(_changes(diff)), Counter()
+            for _, sign, text in changes:
+                for w in names.intersection(ws := words(text)):
+                    left[w] += ws.count(w) if sign == "+" else -ws.count(w)
+            gone = {n for n, more in left.items() if more < 0}
+            self._removed.update(self._describe(commit, gone, changes))
+            names = names - gone
+            if not names:
+                return
+        self._removed.update(dict.fromkeys(names))
+
+    def _describe(self, commit: str, names: Iterable[str], diff: list[tuple[str, str, str]]) -> dict[str, _Removal]:
+        """Return the removal of each name by the change `diff`."""
+        added = sorted({w for _, sign, text in diff if sign == "+" for w in _defined(text)} & self._names)
+        return {n: _Removal(commit, next(iter(difflib.get_close_matches(n, added, 1, 0.6)), ""), any(
+            sign == "-" and n in text and not path.endswith(DATA) and _defines(text, n) for path, sign, text in diff)) for n in names}
 
     def _changed_definitions(self, base: str) -> dict[str, set[str]]:
         """Return the names whose defining line differs from `base`, with the files."""
         if base not in self._diffs:
             before: dict[tuple[str, str], set[str]] = {}
             after: set[str] = set()
-            file = ""
-            for ln in _git(self.top, "diff", "--no-renames", "-U0", base, *self._only_source).splitlines():
-                if ln.startswith("--- "):
-                    file = ln[6:]
-                elif ln[:1] == "-":
-                    for w in _defined(ln[1:]):
-                        before.setdefault((w, " ".join(ln[1:].split())), set()).add(file)
-                elif ln[:1] == "+" and not ln.startswith("+++ "):
-                    after.add(" ".join(ln[1:].split()))
+            for path, sign, text in _changes(self._repo.diff(base, *SOURCE_PATHS).split("\n")):
+                line = " ".join(text.split())
+                if sign == "+":
+                    after.add(line)
+                else:
+                    for w in _defined(text):
+                        before.setdefault((w, line), set()).add(path)
             out: dict[str, set[str]] = {}
-            for (w, text), files in before.items():
-                if text not in after and w in self._names:  # moved lines did not change
+            for (w, line), files in before.items():
+                if line not in after and w in self._names:  # moved lines did not change
                     out.setdefault(w, set()).update(files)
             self._diffs[base] = out
         return self._diffs[base]
+
+
+def _read_text(doc: Path) -> str:
+    return doc.read_text(encoding="utf-8", errors="replace")
 
 
 def _defines(line: str, name: str) -> bool:
@@ -320,17 +454,21 @@ def check_folders(roots: Sequence[str], cfg: DocsConfig) -> dict[str, Any]:
     out: dict[str, Any] = {"docs": [], "unknown": {}}
     checks: dict[Path, SourceCheck] = {}
     for raw in roots:
-        root = Path(raw).expanduser().resolve()
-        if not root.is_dir():
-            raise ValueError(f"docs folder {raw} does not exist")
-        top = repository(root)
+        try:
+            folder = DocsFolder(raw, GIT_SECONDS)
+            paths = [p for p in folder.files() if not p.name.lower().startswith(HISTORY_DOCS)]
+        except GitError as e:
+            out["unknown"][str(raw)] = str(e)
+            continue
+        top = folder.top
         check = checks.get(top) or checks.setdefault(top, SourceCheck(top))
         if check.unknown:
             out["unknown"][str(top)] = check.unknown
-        for path in _markdown_files(root):
-            if path.name.lower().startswith(HISTORY_DOCS):
-                continue
+        check.search(paths)
+        for path in paths:
             state, (doc, _) = check.check(path), read_doc(path, top)
+            if state.unknown and not check.unknown:
+                out["unknown"][str(path)] = state.unknown
             entry: dict[str, Any] = {"file": f"{top.name}/{path.relative_to(top).as_posix()}", **asdict(state)}
             if doc is not None:
                 known = FactFile.load(cfg.facts_dir, doc.id)
@@ -350,12 +488,9 @@ def write_folders(roots: Sequence[str], llm: Any, cfg: DocsConfig, *, model: Opt
     """Write the missing facts for every indexed doc below `roots`. Finished docs are kept if a later one fails."""
     docs: dict[str, Doc] = {}
     for raw in roots:
-        root = Path(raw).expanduser().resolve()
-        if not root.is_dir():
-            raise ValueError(f"docs folder {raw} does not exist")
-        top = repository(root)
-        for path in _markdown_files(root):
-            doc, _ = read_doc(path, top)
+        folder = DocsFolder(raw, GIT_SECONDS)
+        for path in folder.files():
+            doc, _ = read_doc(path, folder.top)
             if doc is not None:
                 docs[doc.id] = doc
     total = FactsReport()

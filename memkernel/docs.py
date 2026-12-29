@@ -12,8 +12,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import threading
+import warnings
+import weakref
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
@@ -34,6 +38,11 @@ PREFIX_SYS = "`<docs>` below holds the user's own documentation, each file under
 MAX_INDEX_KB = 4096
 FACTS_VERSION = "1"  # change it to have all facts written anew
 MIN_PART_TOKENS = 48  # a smaller rest of the budget is not worth a cut-off part
+GIT_SECONDS = 30.0  # for one git call
+GIT_PLAIN = ("core.quotepath", "color.ui", "color.diff", "color.grep", "diff.noprefix", "diff.mnemonicprefix")  # all off
+# The git settings that decide which files are ignored and how they are compared. Nothing else is taken over
+# from the configuration of a docs folder, because most other settings can name a program to run.
+GIT_SETTINGS = ("autocrlf", "eol", "excludesfile", "filemode", "ignorecase", "precomposeunicode", "symlinks")
 
 
 @dataclass(frozen=True)
@@ -196,32 +205,147 @@ def split_sections(body: str) -> list[tuple[str, str]]:
     return [(h, "\n".join(ls).strip()) for h, ls in parts if any(ln.strip() for ln in ls)]
 
 
-def _git(root: Path, *args: str) -> str:
-    """Return what git prints, never colored, or "" if it fails."""
-    plain = [a for key in ("ui", "diff", "grep") for a in ("-c", f"color.{key}=false")]
-    # Passed on explicitly: os.environ has no variables that native code set, for example from a .env file.
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+class GitError(RuntimeError):
+    """A git call that failed or took too long, so its answer is not known."""
+
+
+def _run_git(folder: Path, env: dict[str, str], seconds: float, settings: Sequence[str], *args: str, no: Sequence[int] = ()) -> str:
+    """Return what git prints. `no` lists the exit codes that stand for an empty answer instead of a failure."""
     try:
-        got = subprocess.run(["git", "-C", str(root), *plain, *args], capture_output=True, timeout=30, env=env)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return got.stdout.decode("utf-8", "replace") if got.returncode == 0 else ""
+        got = subprocess.run(["git", "-C", str(folder), *settings, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                             timeout=seconds, env=env)
+    except subprocess.TimeoutExpired:
+        raise GitError(f"git {args[0]} took longer than {seconds:g} s") from None
+    except OSError as e:
+        raise GitError(f"cannot run git: {e.strerror or e}") from e
+    if got.returncode not in (0, *no):
+        why = got.stderr.decode("utf-8", "replace").strip().split("\n", 1)[0]
+        raise GitError(f"git {args[0]} failed: {why or f'exit code {got.returncode}'}")
+    return got.stdout.decode("utf-8", "replace")
 
 
-def _markdown_files(root: Path) -> Iterator[Path]:
-    """Yield the `.md` files below `root`: what git tracks or would add, or outside git all but hidden folders."""
-    listed = [root / n for n in _git(root, "ls-files", "-coz", "--exclude-standard", "--", "*.md").split("\0") if n]
-    # In a repository an empty list means that all files are ignored, or that git failed: never read them then.
-    if not listed and not any((p / ".git").exists() for p in (root, *root.parents)):
-        listed = [p for p in root.rglob("*.md") if not any(s.startswith(".") for s in p.relative_to(root).parts)]
-    for path in sorted(set(listed)):
-        if path.is_file() and path.resolve().is_relative_to(root):  # no links out of the folder
-            yield path
+class Repository:
+    """Reads the git repository around a folder without running anything that its files or its settings name.
+
+    The calls know no branches and no `HEAD`: pass `head()` instead.
+    """
+
+    def __init__(self, folder: Path, seconds: float = GIT_SECONDS):
+        self.folder = folder = folder.resolve()
+        self.seconds = seconds
+        # Passed on explicitly: os.environ has no variables that native code set, for example from a .env file.
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="none")
+        self._plain = env  # only for rev-parse and config, which just read
+        told = _run_git(folder, env, seconds, (), "rev-parse", "--show-object-format", "--is-shallow-repository",
+                        "--absolute-git-dir", "--git-common-dir", "--show-toplevel").removesuffix("\n").split("\n")
+        if len(told) != 5:
+            raise GitError(f"git does not describe the repository of {folder}")
+        objects, shallow, git_dir, common_dir, top = told
+        self.top = Path(top).resolve()
+        if not folder.is_relative_to(self.top):
+            raise GitError(f"the repository of {folder} keeps its files in {self.top}")
+        self.shallow = shallow == "true"
+        kept = _run_git(folder, env, seconds, (), "config", "-z", "--get-regexp",
+                        rf"^(core\.({'|'.join(GIT_SETTINGS)})|remote\..*\.promisor|extensions\.partialclone)$", no=(1,))
+        settings = [kv.partition("\n") for kv in kept.split("\0") if kv]
+        self.partial = any(not key.startswith("core.") for key, _, _ in settings)  # file contents may be missing
+        # Git before 2.32 still reads the user's own settings, which may change how the output looks.
+        self._settings = [a for name in GIT_PLAIN for a in ("-c", f"{name}=false")]
+        for key, eq, value in settings:
+            if key.startswith("core."):
+                self._settings += ["-c", f"{key}={value if eq else 'true'}"]
+        # Git takes settings, hooks and attributes from the common folder, so it gets one that has none.
+        common = (folder / common_dir).resolve()
+        try:
+            own = Path(tempfile.mkdtemp(prefix="memkernel-git-"))
+            weakref.finalize(self, shutil.rmtree, own, ignore_errors=True)
+            (own / "refs").mkdir()
+            (own / "info").mkdir()
+            (own / "none").touch()
+            (own / "config").write_text("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"
+                                        if objects == "sha256" else "[core]\n\trepositoryformatversion = 0\n", encoding="utf-8")
+            if (common / "info" / "exclude").is_file():
+                shutil.copyfile(common / "info" / "exclude", own / "info" / "exclude")
+        except OSError as e:
+            raise GitError(f"cannot prepare the git calls for {folder}: {e}") from e
+        self._env = {**env, "GIT_DIR": git_dir, "GIT_COMMON_DIR": str(own), "GIT_OBJECT_DIRECTORY": str(common / "objects"),
+                     "GIT_WORK_TREE": top, "GIT_CONFIG_GLOBAL": str(own / "none"), "GIT_CONFIG_NOSYSTEM": "1"}
+
+    @classmethod
+    def around(cls, folder: Path, seconds: float = GIT_SECONDS) -> Optional["Repository"]:
+        """Return the repository that `folder` is in, or None if it is in none. Each git call may take `seconds`."""
+        return cls(folder, seconds) if any((p / ".git").exists() for p in (folder, *folder.parents)) else None
+
+    def head(self) -> str:
+        """Return the hash of the checked-out commit, or "" if there is none yet."""
+        return _run_git(self.folder, self._plain, self.seconds, (), "rev-parse", "-q", "--verify", "HEAD", no=(1,)).strip()
+
+    def git(self, *args: str, no: Sequence[int] = ()) -> str:
+        """Return what git prints, never colored. Raises a GitError if it fails, except with an exit code in `no`."""
+        return _run_git(self.folder, self._env, self.seconds, self._settings, *args, no=no)
+
+    def diff(self, commit: str, *args: str) -> str:
+        """Return how the files on disk differ from `commit`. Submodules are left out: git would run in them as well."""
+        return self.git("diff", "--ignore-submodules=all", "-U0", "--no-renames", commit, *args)
+
+    def lines(self, *args: str) -> Iterator[str]:
+        """Yield the lines git prints as they come. Raises a GitError if it fails or takes too long."""
+        late = threading.Event()
+        with tempfile.TemporaryFile() as err:
+            try:
+                proc = subprocess.Popen(["git", "-C", str(self.folder), *self._settings, *args], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=err, env=self._env)
+            except OSError as e:
+                raise GitError(f"cannot run git: {e.strerror or e}") from e
+            timer = threading.Timer(self.seconds, lambda: (late.set(), proc.kill()))
+            timer.daemon = True
+            timer.start()
+            with proc:
+                try:
+                    for raw in proc.stdout:
+                        yield raw.decode("utf-8", "replace").rstrip("\n")
+                    failed = proc.wait() != 0
+                finally:
+                    timer.cancel()
+                    proc.kill()  # nobody reads the rest
+            if failed:
+                err.seek(0)
+                why = err.readline().decode("utf-8", "replace").strip()
+                raise GitError(f"git {args[0]} took longer than {self.seconds:g} s" if late.is_set() else f"git {args[0]} failed: {why}")
+
+
+def docs_root(folder: str | Path) -> Path:
+    """Return the full path of a docs folder. Raises a ValueError if there is none."""
+    root = Path(folder).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"docs folder {folder} does not exist")
+    return root
+
+
+class DocsFolder:
+    """A folder of Markdown docs, in a git repository or on its own."""
+
+    def __init__(self, folder: str | Path, seconds: float = GIT_SECONDS):
+        self.root = docs_root(folder)
+        self.repo = Repository.around(self.root, seconds)
+        self.top = self.repo.top if self.repo else self.root  # names of docs start here
+
+    def files(self) -> Iterator[Path]:
+        """Yield the `.md` files: what git tracks or would add, or outside git all but those in hidden folders."""
+        if self.repo:
+            names = self.repo.git("ls-files", "-coz", "--exclude-standard", "--", "*.md").split("\0")
+            listed = [self.root / n for n in names if n]
+        else:
+            listed = [p for p in self.root.rglob("*.md") if not any(s.startswith(".") for s in p.relative_to(self.root).parts)]
+        for path in sorted(set(listed)):
+            if os.path.isfile(path) and path.resolve().is_relative_to(self.root):  # no links out of the folder
+                yield path
 
 
 def repository(root: Path) -> Path:
     """Return the top level of the git repository around `root`, or `root` itself."""
-    return Path(_git(root, "rev-parse", "--show-toplevel").strip() or root).resolve()
+    return DocsFolder(root).top
 
 
 def read_doc(path: Path, top: Path) -> tuple[Optional[Doc], str]:
@@ -266,18 +390,21 @@ class DocIndex:
         self._all_tokens = 0  # size of that block, also when it does not fit; 0 if never measured
         self._stamp: Optional[list[tuple[str, int, int]]] = None
         self._lock = threading.RLock()
-        self._roots: list[tuple[Path, Path]] = []  # (folder, repository top level)
-        for raw in config.roots:
-            root = Path(raw).expanduser().resolve()
-            if not root.is_dir():
-                raise ValueError(f"docs folder {raw} does not exist")
-            self._roots.append((root, repository(root)))
+        self._roots = [docs_root(folder) for folder in config.roots]
         self.refresh()
 
     def refresh(self) -> bool:
         """Re-read the folders if a file was added, changed or removed. Returns whether anything changed."""
         with self._lock:
-            found = {p: top for root, top in self._roots if root.is_dir() for p in _markdown_files(root)}
+            first = self._stamp is None
+            try:
+                folders = [DocsFolder(root) for root in self._roots if root.is_dir()]
+                found = {p: folder.top for folder in folders for p in folder.files()}
+            except GitError as e:
+                if first:
+                    raise
+                warnings.warn(f"the docs were not read again: {e}", stacklevel=2)
+                return False
             facts_dir = Path(self.cfg.facts_dir).expanduser()
             stamp = []
             for p in [*found, *sorted(facts_dir.glob("*.json"))]:

@@ -240,6 +240,40 @@ def test_names_the_code_only_used_are_a_weaker_hint(repo, capsys):
     assert not state.outdated and [o.name for o in state.maybe] == ["run_mode"]
 
 
+@pytest.mark.parametrize("committed, edit", [(False, False), (False, True), (True, False)])
+def test_moving_a_doc_does_not_hide_a_removed_name(repo, committed, edit):
+    (repo / "player.cr").write_text((repo / "player.cr").read_text().replace("seek_to", "seek_at"))
+    _commit(repo, "rename seek")
+    (repo / "docs").mkdir()
+    _git(repo, "mv", "guide.md", "docs/player.md")
+    if edit:
+        (repo / "docs" / "player.md").write_text(DOC + "\nMore to come.\n")
+    if committed:
+        _commit(repo, "move the doc")
+    (o,) = SourceCheck(repo).check(repo / "docs" / "player.md").outdated
+    assert o.name == "seek_to" and "rename seek" in o.why
+
+
+@pytest.mark.parametrize("target, found", [
+    ("history.cr", True), ("newsfeed.cr", True), ("license_check.cr", True), ("other.cr", True),
+    ("CHANGELOG", False), ("history.json", False),
+])
+def test_code_may_live_in_files_named_like_a_changelog(repo, target, found):
+    code = (repo / "player.cr").read_text()
+    (repo / "player.cr").write_text(code.replace("seek_to", "seek_at"))
+    (repo / target).write_text("def seek_to(time)\nend\n")
+    assert (not SourceCheck(repo).check(repo / "guide.md").outdated) is found
+    _commit(repo, "move seek")
+    assert (not SourceCheck(repo).check(repo / "guide.md").outdated) is found
+
+
+def test_names_in_a_very_large_source_file_are_found(repo):
+    path = repo / "player.cr"
+    path.write_text(path.read_text() + "# " + "x " * 1_050_000 + "\n")
+    state = SourceCheck(repo).check(repo / "guide.md")
+    assert not state.outdated and not state.maybe
+
+
 @pytest.mark.parametrize("line, want", [
     ("def old_one(a)", True), ("  old_one: float = 0.5", True), ("float old_one = 0.5f;", True),
     ("static void old_one(int a) {", True), ("size_t old_one(int a) const;", True), ("old_one = 3", True),
