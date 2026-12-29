@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import queue
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Sequence
 
@@ -247,12 +247,9 @@ class MemKernelSession:
         """Build a ready-to-use MemKernelSession directly from a MemKernelConfig."""
         llm = build_llm_client(config.llm, mock_handler=mock_handler)
         tok, emb, rr = build_retrieval_stack(config.retrieval, lazy=lazy_retrieval)
-        scfg = config.session
-        if not scfg.model:
-            scfg.model = config.llm.model
         return cls(
             llm, tok, emb, rr,
-            session_cfg=scfg,
+            session_cfg=replace(config.session, model=config.session.model or config.llm.model),
             store_cfg=config.store,
             ops_cfg=config.ops,
             session_id=session_id,

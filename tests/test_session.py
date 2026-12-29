@@ -123,6 +123,16 @@ def test_from_config_factory():
     assert r.reply
 
 
+def test_from_config_leaves_the_config_unchanged():
+    cfg = MemKernelConfig.from_preset(64, provider="mock")
+    MemKernelSession.from_config(cfg).close()
+    assert cfg == MemKernelConfig.from_preset(64, provider="mock")
+    cfg.llm.model = "other"
+    sess = MemKernelSession.from_config(cfg)
+    assert sess.cfg.model == "other" and sess.chat("Hi").model == "other"
+    sess.close()
+
+
 def test_configurable_persona_prompt_and_file(tmp_path):
     sess, llm = _make_session("memkernel", persona_prompt="You are Captain Ada, a terse systems architect.", auto_sleep_enabled=False)
     sess.chat("Hi")
