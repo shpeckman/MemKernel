@@ -505,8 +505,7 @@ class MemKernelStore:
         index_vec: bool = True,
         protect: set[int] = frozenset(),
     ) -> list[int]:
-        """Bulk write_item(): embeds texts in batched passes outside the write lock and passes
-        each precomputed vector straight into write_item_unlocked() so embeddings are computed once."""
+        """Stores many texts at once and returns one id per text, NONE16 for each text that does not fit."""
         return [int(x) for x in self._native.write_items(
             [str(t) for t in texts],
             kind=int(ItemKind(kind)),

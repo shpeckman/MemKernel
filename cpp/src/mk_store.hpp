@@ -20,6 +20,8 @@
 
 namespace mk {
 
+struct NpyArray;
+
 // ================================================================ Physical byte constants
 constexpr uint32_t kMinCapacityBytes  = 32 * 1024;
 constexpr uint32_t kTokenBytes        = 3;
@@ -332,6 +334,12 @@ struct ActiveItemInfo {
     int32_t superseded_day = 0;
 };
 
+// The text of one item as reads return it, with its search words.
+struct ItemText {
+    std::string text;
+    std::vector<std::string> words;
+};
+
 struct StoreSnapshot {
     std::vector<uint8_t> pages;
     std::vector<int8_t> idx_vecs;
@@ -345,6 +353,32 @@ struct StoreSnapshot {
     int32_t first_day = 0;
     uint32_t tick = 0;
     uint16_t style_item_id = kNone16;
+    std::vector<ItemText> texts;                            // by item id
+    std::unordered_map<std::string, uint16_t> ent_by_key;  // norm_key(name) -> entity id
+};
+
+using NameVecs = std::unordered_map<std::string, std::vector<float>>;  // entity name -> its vector
+
+// An entity name ready to be stored.
+struct StagedName {
+    std::string name;   // cleaned and cut to max_name_bytes
+    std::string key;    // norm_key(name)
+    uint8_t flags = 0;  // the flags of the entity if the name is new
+};
+
+// A text ready to be stored: tokenized and, if it is indexed, embedded.
+struct StagedItem {
+    ItemRec rec{};  // what is known before the item has a place
+    int32_t n_pages = 0;
+    std::vector<int32_t> tokens;
+    std::string clean;  // the text the index vector is made from
+    ItemText stored;    // what reads return
+    bool indexed = true;
+    std::vector<float> vec;
+    std::vector<StagedName> names;
+    bool names_given = false;         // otherwise names holds just the owner
+    std::optional<StagedName> event;  // becomes the parent event
+    NameVecs name_vecs;               // vectors of names, as far as they are known
 };
 
 struct ChatMessage {
@@ -404,6 +438,7 @@ public:
     void restore_bytes(const StoreSnapshot & snap);
 
     // Atomic transactions (supports nested calls on owning thread via tx_owner_)
+    // A thread in a transaction holds the store. Writes that need a model fail there while the models are paused.
     void begin_tx(uint64_t staged_bytes = 0);
     void tx_charge(uint64_t n_bytes);
     void commit_tx();
@@ -451,6 +486,8 @@ public:
     // counts from any start. Dates more than kMaxDay days before the current day become that oldest day.
     void advance_day(std::optional<int32_t> day = std::nullopt);
     std::optional<uint16_t> find_or_create_entity(const std::string & raw_name, bool is_event = false);
+    // Stores a text and returns its id, or kNone16 for a BUFFER item under memory pressure. Throws WriteRejectedError when
+    // the text is too long for one item or no room can be made. Like every write, it changes nothing when it throws.
     uint16_t write_item(
         const std::string & text,
         ItemKind kind = ItemKind::FACT,
@@ -463,9 +500,8 @@ public:
         bool index_vec = true,
         const std::unordered_set<uint16_t> & protect = {}
     );
-    // Bulk write_item(): pre-embeds texts in GPU-sized batches outside the write lock
-    // and passes each vector directly as precomputed_vec to write_item_unlocked() so
-    // embeddings are never computed twice (works with both native embedders and embed_cb).
+    // Stores many texts at once and returns one id per text, kNone16 for each text that does not fit. No text of the batch
+    // is evicted for another one.
     std::vector<uint16_t> write_items(
         const std::vector<std::string> & texts,
         ItemKind kind = ItemKind::FACT,
@@ -478,6 +514,17 @@ public:
         bool index_vec = true,
         const std::unordered_set<uint16_t> & protect = {}
     );
+    // Does the model work of a write ahead of time, so that storing the result in a transaction needs no model.
+    StagedItem stage_item(
+        const std::string & text,
+        ItemKind kind = ItemKind::FACT,
+        ItemSrc src = ItemSrc::U,
+        ItemOwner owner = ItemOwner::USER,
+        ItemTier tier = ItemTier::DURABLE,
+        const std::vector<std::string> & entities = {}
+    );
+    // Replaces items by a new text, which takes over their hits and, without entities of its own, their entities. The old
+    // ones become history unless the new text repeats them, is_merge is set or memory is short. The style note is no target.
     uint16_t supersede_items(
         const std::vector<uint16_t> & target_ids,
         const std::string & new_text,
@@ -488,6 +535,7 @@ public:
         ItemKind kind = ItemKind::FACT,
         bool is_merge = false
     );
+    uint16_t supersede_items(const std::vector<uint16_t> & target_ids, StagedItem item, bool is_merge = false);
     // Moves an outdated item into history (or deletes it under memory pressure). Returns false when the item is gone or
     // its text is no longer expected_text; throws SourceLockError when by_src may not override it. The successor, if
     // given, takes over the item's useful_hits.
@@ -513,6 +561,7 @@ public:
     ProfileSections build_profile_sections(int32_t max_user_items = 48, int32_t max_ai_items = 6) const;
 
     // Real-time coordination hooks (Stage 4)
+    // Counts the changes that can alter what a read returns, apart from the use counts that reads record themselves.
     uint64_t mutation_seq() const { return mutation_seq_.load(std::memory_order_acquire); }
     void set_pause_gate(std::shared_ptr<GpuPauseGate> gate);
     bool set_cpu_affinity(const std::vector<int32_t> & cpus, int32_t n_threads = 0);
@@ -545,59 +594,98 @@ private:
         std::unique_lock<std::shared_mutex> lk_;
     };
 
-    bool is_tx_owner_unlocked() const {
-        return in_tx_ && tx_owner_ == std::this_thread::get_id();
+    bool is_tx_owner() const {
+        return tx_owner_.load(std::memory_order_acquire) == std::this_thread::get_id();
     }
+
+    using EvictionKey = std::tuple<int32_t, double, uint32_t>;
+    class Planner;
+
+    // What a write changes, worked out before it changes anything.
+    struct Plan {
+        std::vector<uint16_t> archive;  // items that become history
+        std::vector<uint16_t> erase;    // items that go, evicted ones included
+        std::vector<uint16_t> keep;     // entities that the new items use, so they stay
+        std::vector<uint8_t> stored;    // per staged item: whether it is stored
+        uint16_t date_from = kNone16;   // the item whose date the new ones take over
+        int32_t n_evicted = 0;
+        bool drops_orphans = false;     // entities without items go
+    };
+    // Works out which items a write archives, erases or evicts. Returns false to call the write off.
+    using Decide = std::function<bool(Planner &)>;
+    // Whether the store takes a text. A write names the worst answer it accepts; a worse one is an error.
+    enum class Room : uint8_t { FITS, HELD_BACK, FULL };
+
+    // The vectors a write still needs.
+    struct Missing {
+        std::vector<size_t> docs;
+        std::vector<std::string> names;
+        bool empty() const { return docs.empty() && names.empty(); }
+    };
+
+    // The page count of an item is one byte, and one text may take up at most half of the pages.
+    int32_t max_item_pages() const { return std::min<int32_t>(255, layout_.P / 2); }
+    std::string too_long(const StagedItem & item) const;
+    StagedItem stage_text(const std::string & text, ItemKind kind, ItemSrc src, ItemOwner owner, ItemTier tier) const;
+    StagedItem stage_fact(
+        const std::string & text, ItemKind kind, ItemSrc src, ItemOwner owner, ItemTier tier,
+        const std::vector<std::string> & entities
+    ) const;
+    std::optional<StagedName> stage_name(const std::string & raw_name, bool is_event) const;
+    std::vector<StagedName> stage_names(const std::vector<std::string> & entities, ItemOwner owner) const;
+    void embed_missing(std::vector<StagedItem> & items, const Missing & missing, NameVecs & fresh) const;
+    // Runs a write: decides and plans under the shared lock, embeds without a lock, then commits under the exclusive lock.
+    // Returns one id per item.
+    std::vector<uint16_t> apply(
+        std::vector<StagedItem> & items, const std::unordered_set<uint16_t> & protect, Room accepted, const Decide & decide
+    );
+    void fill_from(const std::map<std::string, NpyArray> & arrays);
+    void count_events(const char * counter, int64_t n);
 
     // Internal unlocked methods (caller must hold appropriate lock)
     void verify_invariants_unlocked() const;
     void check_inv_unlocked() const;
     UsedCounts used_counts_unlocked() const;
+    double pressure_of(const UsedCounts & u) const;
     double pressure_unlocked() const;
     StoreSnapshot snapshot_bytes_unlocked() const;
-    void restore_bytes_unlocked(const StoreSnapshot & snap);
+    void restore_bytes_unlocked(StoreSnapshot snap);
 
     std::vector<int32_t> read_page_tokens_unlocked(uint16_t head_page) const;
-    std::string read_item_text_unlocked(uint16_t item_id) const;
-    std::pair<uint16_t, uint8_t> alloc_pages_unlocked(const std::vector<int32_t> & tok_ids);
+    const std::string & read_item_text_unlocked(uint16_t item_id) const;
+    uint16_t alloc_pages_unlocked(const std::vector<int32_t> & tok_ids, int32_t n_pages);
     void free_item_pages_unlocked(uint16_t head_page);
 
     std::string get_entity_name_unlocked(uint16_t ent_id) const;
     int32_t compact_name_arena_unlocked();
-    int32_t gc_orphan_entities_unlocked();
-    std::optional<uint16_t> find_or_create_entity_unlocked(const std::string & raw_name, bool is_event);
-    bool add_edge_unlocked(uint16_t ent_id, uint16_t item_id);
+    int32_t gc_orphan_entities_unlocked(const std::vector<uint16_t> & keep = {});
+    bool is_entity_unlocked(uint16_t ent_id) const;
+    bool is_merged_by_vector(uint8_t ent_flags) const;
+    void missing_names_unlocked(const std::vector<StagedName> & names, const NameVecs & fresh, std::vector<std::string> & out) const;
+    Missing missing_unlocked(const std::vector<StagedItem> & items, const Plan & plan, const NameVecs & fresh) const;
+    void prune_name_vecs_unlocked();
+    uint16_t place_entity_unlocked(const StagedName & name);
+    void add_edge_unlocked(uint16_t ent_id, uint16_t item_id);
     std::vector<std::string> item_entities_unlocked(uint16_t item_id) const;
     std::unordered_set<uint16_t> item_canonical_ids_unlocked(uint16_t item_id) const;
     bool is_history_item_unlocked(uint16_t item_id) const;
 
-    bool delete_item_unlocked(uint16_t item_id);
-    bool keeps_history_unlocked() const;
+    void erase_items_unlocked(const std::vector<uint16_t> & item_ids, const std::vector<uint16_t> & keep = {});
+    bool keeps_history(double pressure) const;
     void archive_item_unlocked(uint16_t item_id, uint32_t superseded_ts);
+    void check_source_unlocked(uint16_t item_id, ItemSrc by_src);
     bool can_retire_unlocked(uint16_t item_id, const std::string & expected_text, ItemSrc by_src);
-    std::vector<double> compute_leverage_scores_unlocked() const;
     double shadow_price_unlocked() const;
-    std::tuple<int32_t, double, uint32_t> eviction_key_unlocked(uint16_t iid, const std::vector<double> * leverage = nullptr) const;
-    std::optional<uint16_t> evict_one_unlocked(const std::unordered_set<uint16_t> & protect, bool allow_core);
-    void ensure_space_unlocked(
-        int32_t need_pages, int32_t need_items, int32_t need_index,
-        int32_t need_ents, int32_t need_edges, uint32_t need_name_bytes,
-        const std::unordered_set<uint16_t> & protect
-    );
 
     uint32_t next_ts_unlocked();
     uint32_t now_unlocked();
     int32_t day_of_unlocked(uint32_t ts) const { return first_day_ + ts_day(ts); }
     void move_first_day_unlocked(int32_t first_day);
-    void attach_index_vector_unlocked(uint16_t item_id, const std::string & text, const std::vector<float> * precomputed_vec = nullptr);
-    uint16_t write_item_unlocked(
-        const std::string & text,
-        ItemKind kind, ItemSrc src, ItemOwner owner, ItemTier tier,
-        const std::vector<std::string> & entities,
-        uint16_t parent_event, uint8_t flags, bool index_vec,
-        const std::unordered_set<uint16_t> & protect,
-        const std::vector<float> * precomputed_vec = nullptr
-    );
+    std::optional<Plan> plan_unlocked(
+        const std::vector<StagedItem> & items, const std::unordered_set<uint16_t> & protect, Room accepted, const Decide & decide
+    ) const;
+    std::vector<uint16_t> commit_unlocked(const std::vector<StagedItem> & items, const Plan & plan, NameVecs & fresh);
+    uint16_t place_item_unlocked(const StagedItem & item, uint32_t date);
 
     StoreConfig cfg_;
     StoreLayout layout_;
@@ -621,16 +709,15 @@ private:
     // Concurrency & transaction state
     mutable std::shared_mutex rw_mu_;
     std::unique_lock<std::shared_mutex> tx_lock_;
-    bool in_tx_ = false;
-    std::thread::id tx_owner_{};
+    std::atomic<std::thread::id> tx_owner_{};  // the default id outside transactions
     uint64_t tx_staged_bytes_ = 0;
     std::vector<StoreSnapshot> tx_stack_;
 
-    // Ephemeral entity embedding cache & lexical BM25 caches (not counted against physical byte budget)
-    std::unordered_map<uint16_t, std::vector<float>> ent_emb_cache_;
-    std::unordered_map<uint16_t, std::string> item_text_cache_;
-    std::unordered_map<uint16_t, std::vector<std::string>> item_lex_cache_;
-    void rebuild_lex_cache_unlocked();
+    // Derived from the buffers and not counted against the byte budget: item texts, entity keys and name vectors.
+    std::vector<ItemText> item_text_;
+    std::unordered_map<std::string, uint16_t> ent_by_key_;
+    NameVecs name_vecs_;
+    void rebuild_derived_unlocked();
 
     mutable std::mutex cnt_mu_;
     std::map<std::string, int64_t> counters_;

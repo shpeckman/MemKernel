@@ -59,7 +59,9 @@ def test_write_items_empty_and_no_index() -> None:
 
 def test_write_items_empty_element_raises() -> None:
     st, emb = _make_store()
+    before = st.snapshot_hash()
     with pytest.raises(ValueError):
         st.write_items(["valid note", "   "])
-    # Only the non-empty text was embedded; the empty text triggers the same validation error as write_item().
-    assert emb.total_docs == 1
+    # All texts are checked before the first one is embedded or stored.
+    assert emb.total_docs == 0
+    assert st.snapshot_hash() == before
