@@ -13,7 +13,7 @@ std::string clean_text(const std::string & text);
 // Case- and delimiter-insensitive normalization key for sparse matching and canonical lookup.
 std::string norm_key(const std::string & text);
 
-// Neutralize structural XML tags (<profile>, <recalled_memory>, <tool_response>, <memory>, <system>, <user>, <assistant>).
+// Turns the angle brackets of tags that mark parts of a prompt into square ones (same tags as memkernel/common.py:_RE_XML_TAG).
 std::string neutralize_xml(const std::string & text);
 
 // Extract structural hard literals (exact parity with memkernel/common.py:_RE_HARD_LIT).
