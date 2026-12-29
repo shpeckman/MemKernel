@@ -139,15 +139,36 @@ def test_facts_still_age_with_calendar_days():
 
 def test_dates_older_than_the_range_become_the_oldest_day():
     st = _store()
-    first = st.write_item("User was born in Ghent.")
+    ids = [st.write_item(f"User lived in Ghent for {n} years.") for n in range(3)]
     st.advance_day(3)
-    second = st.write_item("User moved to Bruges.")
-    st.advance_day(20251229)
-    last = st.write_item("User moved to Ostend.")
+    ids.append(st.write_item("User moved to Bruges."))  # a later day, but a smaller number within it
+    st.advance_day(20250000)
+    ids.append(st.write_item("User moved to Ostend."))
+    st.advance_day(20250010)
+    ids.append(st.write_item("User moved to Bruges again."))
     day = {i["item_id"]: i["day"] for i in st.active_items()}
-    assert day[first] == day[second] == 20251229 - 4095 and day[last] == 20251229
-    assert _created(st, first) <= _created(st, second) < _created(st, last)
+    assert [day[i] for i in ids] == [20250010 - 4095] * 4 + [20250000, 20250010]
+    created = [_created(st, i) for i in ids]
+    assert created == sorted(set(created))
     st.verify_invariants()
+
+
+def test_v14_file_with_large_days_loads_unchanged(tmp_path: Path):
+    st = _store()
+    st.advance_day(100)
+    old = st.write_item("User lives in Ghent.")
+    st.save(tmp_path / "s.npz")
+    with np.load(tmp_path / "s.npz") as d:
+        arrays = {k: d[k] for k in d.files}
+    meta = json.loads(bytes(arrays["meta_json"]))
+    del meta["first_day"]  # as v1.4.0 wrote it, on a later day
+    meta["cur_day"] = 5000
+    arrays["meta_json"] = np.frombuffer(json.dumps(meta).encode(), np.uint8)
+    np.savez_compressed(tmp_path / "v14.npz", **arrays)
+    back = MemKernelStore.from_file(tmp_path / "v14.npz", CharTokenizer(), HashEmbedder(), None)
+    assert np.array_equal(back.items, st.items) and back.active_items()[old]["day"] == 100
+    new = back.write_item("User lives in Bruges.")
+    assert {i["item_id"]: i["day"] for i in back.active_items()} == {old: 905, new: 5000}
 
 
 def test_prefetch_does_not_serve_a_fact_that_was_retired_since():

@@ -655,6 +655,7 @@ StoreSnapshot Store::snapshot_bytes_unlocked() const {
     s.edges = edges_;
     s.name_used = name_used_;
     s.cur_day = cur_day_;
+    s.first_day = first_day_;
     s.tick = tick_;
     s.style_item_id = style_item_id_;
     return s;
@@ -682,6 +683,7 @@ void Store::restore_bytes_unlocked(const StoreSnapshot & snap) {
     edges_ = snap.edges;
     name_used_ = snap.name_used;
     cur_day_ = snap.cur_day;
+    first_day_ = snap.first_day;
     tick_ = snap.tick;
     style_item_id_ = snap.style_item_id;
     ent_emb_cache_.clear();
@@ -703,6 +705,7 @@ std::string Store::snapshot_hash() const {
     ReadGuard lk(*this);
     std::string tail = std::to_string(name_used_) + ":" + std::to_string(cur_day_) + ":" +
                        std::to_string(tick_) + ":" + std::to_string(style_item_id_);
+    if (first_day_ != 0) tail += ":" + std::to_string(first_day_);
     return sha256_hex({
         {pages_.data(), pages_.size()},
         {reinterpret_cast<const uint8_t *>(idx_vecs_.data()), idx_vecs_.size()},
@@ -1614,19 +1617,38 @@ void Store::advance_day(std::optional<int32_t> day) {
     WriteGuard lk(*this);
     const int32_t next = day.value_or(cur_day_ + (cur_day_ < std::numeric_limits<int32_t>::max() ? 1 : 0));
     if (next <= cur_day_) return;  // the ticks of a day keep counting, so later facts stay later
-    const int32_t shift = first_day(next) - first_day(cur_day_);
-    if (shift > 0) {
-        auto shifted = [shift](uint32_t ts) { return pack_ts(ts_day(ts) - shift, ts_tick(ts)); };
-        for (auto & it : items_) {
-            if (it.status != static_cast<uint8_t>(ItemStatus::ACTIVE)) continue;
-            it.created = shifted(it.created);
-            it.last_hit = shifted(it.last_hit);
-        }
-        for (auto & e : ents_) e.last_day = static_cast<uint16_t>(std::max<int32_t>(0, e.last_day - shift));
-    }
     cur_day_ = next;
     tick_ = 0;
     mutation_seq_.fetch_add(1, std::memory_order_release);
+}
+
+void Store::move_first_day_unlocked(int32_t first_day) {
+    const int32_t shift = first_day - first_day_;
+    // Dates before the new first day fall together on it, numbered in their old order.
+    std::vector<uint32_t> early;
+    for (const auto & it : items_) {
+        if (it.status != static_cast<uint8_t>(ItemStatus::ACTIVE)) continue;
+        for (uint32_t ts : {it.created, it.last_hit}) if (ts_day(ts) <= shift) early.push_back(ts);
+    }
+    std::sort(early.begin(), early.end());
+    early.erase(std::unique(early.begin(), early.end()), early.end());
+    auto moved = [&](uint32_t ts) {
+        if (ts_day(ts) > shift) return pack_ts(ts_day(ts) - shift, ts_tick(ts));
+        return pack_ts(0, static_cast<uint32_t>(std::lower_bound(early.begin(), early.end(), ts) - early.begin()) + 1u);
+    };
+    for (auto & it : items_) {
+        if (it.status != static_cast<uint8_t>(ItemStatus::ACTIVE)) continue;
+        it.created = moved(it.created);
+        it.last_hit = moved(it.last_hit);
+    }
+    for (auto & e : ents_) e.last_day = static_cast<uint16_t>(std::max<int32_t>(0, e.last_day - shift));
+    first_day_ = first_day;
+}
+
+uint32_t Store::now_unlocked() {
+    constexpr int32_t span = static_cast<int32_t>(kMaxDay);
+    if (cur_day_ > span && cur_day_ - span > first_day_) move_first_day_unlocked(cur_day_ - span);
+    return pack_ts(cur_day_ - first_day_, tick_);
 }
 
 uint32_t Store::next_ts_unlocked() {
@@ -2907,6 +2929,7 @@ void Store::save(const std::string & npz_path) const {
     json meta = {
         {"name_used", name_used_},
         {"cur_day", cur_day_},
+        {"first_day", first_day_},
         {"tick", tick_},
         {"style_item_id", style_item_id_},
         {"capacity_bytes", layout_.capacity_bytes},
@@ -3009,6 +3032,7 @@ void Store::load(const std::string & npz_path) {
     json meta = json::parse(meta_str);
     name_used_ = meta.at("name_used").get<uint32_t>();
     cur_day_ = meta.at("cur_day").get<int32_t>();
+    first_day_ = meta.value("first_day", 0);  // files from before v1.5 count from day 0
     tick_ = meta.at("tick").get<uint32_t>();
     style_item_id_ = meta.at("style_item_id").get<uint16_t>();
     if (meta.contains("counters") && meta["counters"].is_object()) {
