@@ -126,6 +126,22 @@ def test_a_full_entity_table_gives_up_links_that_connect_nothing():
     st.verify_invariants()
 
 
+def test_a_name_that_a_write_reuses_still_takes_up_its_place():
+    st = _store(64)
+    names = [f"client-{i}" for i in range(st.layout.E)]
+    least = st.write_item("Parcel 0 is ready.", src="A", tier="event", entities=names[:1])
+    second = st.write_item("Parcel 1 is ready.", src="T", entities=names[1:2])
+    kept = {st.write_item(f"Parcels {i} and up are ready.", entities=names[i:i + 3]) for i in range(2, len(names), 3)}
+    assert st.usage_report()["ents"][0] == st.layout.E and st.stats_counters["evictions"] == 0
+
+    # The first eviction frees no entity, because the new text uses the same name again.
+    new = st.write_item("Parcel 0 is lost.", entities=[names[0], "warehouse-9"], protect=kept)
+    assert set(st.item_entities(new)) == {names[0], "warehouse-9"}
+    assert {i["item_id"] for i in st.active_items()} == kept | {new} and st.stats_counters["evictions"] == 2
+    assert new in (least, second) and st.usage_report()["ents"][0] == st.layout.E
+    st.verify_invariants()
+
+
 def test_a_full_entity_table_still_keeps_history():
     st = _store(64)
     old = st.write_item("The lunch is at noon.", entities=["lunch"])
