@@ -1,6 +1,7 @@
 /** HTTP client for a `memkernel serve` process on this computer. */
 
-import { readFile } from 'node:fs/promises'
+import { createHmac, randomBytes } from 'node:crypto'
+import { access, readFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -22,6 +23,17 @@ export interface RecallResult {
 }
 
 const MAX_RESPONSE_BYTES = 1024 * 1024
+
+/**
+ * File in the data directory of a service that can prove who it is. A program of another user cannot
+ * create or remove it there, so it cannot pass itself off as an older service that lacks the proof.
+ */
+export const PROOF_MARKER = 'proves-identity'
+
+/** What the service on `port` answers to `nonce`. Only a holder of the token can compute it. */
+export function identityProof(token: string, port: number, nonce: string): string {
+  return createHmac('sha256', token).update(`memkernel-identity:${port}:${nonce}`).digest('hex')
+}
 
 /**
  * Data directory of the service, which holds the token file.
@@ -73,21 +85,51 @@ export class MemKernelClient {
     await this.post('/v1/ingest/report', { project, task, text })
   }
 
-  /**
-   * node:http rather than fetch: the global fetch may be routed through a proxy,
-   * and it sends browser headers that the service refuses.
-   */
   private async post(path: string, body: object, signal?: AbortSignal): Promise<Record<string, unknown>> {
-    const { port, dataDir, timeoutMs } = this.options
+    const { dataDir, timeoutMs } = this.options
+    const deadline = AbortSignal.timeout(timeoutMs)
     let token: string
+    let provesIdentity: boolean
     try {
       // Read on every call, so that a service started later is picked up.
       token = (await readFile(join(dataDir, 'token'), 'ascii')).trim()
+      provesIdentity = await access(join(dataDir, PROOF_MARKER)).then(() => true, (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return false
+        throw error
+      })
     } catch (error) {
       throw unavailable(`no MemKernel token in ${dataDir} (start \`memkernel serve\`)`, error)
     }
-    const data = Buffer.from(JSON.stringify(body))
-    const deadline = AbortSignal.timeout(timeoutMs)
+    if (provesIdentity) await this.checkIdentity(token, deadline, signal)
+    const { status, value } = await this.send('POST', path, deadline, signal, token, body)
+    if (status !== 200) {
+      const hint = status === 401 ? ' (token mismatch: check dataDir and port)' : ''
+      throw unavailable(`MemKernel answered HTTP ${status}${hint}`)
+    }
+    if (value === undefined) throw unavailable('MemKernel sent an invalid answer')
+    return value
+  }
+
+  /** Throws unless the program on the port knows the token. It is sent neither the token nor any text. */
+  private async checkIdentity(token: string, deadline: AbortSignal, signal?: AbortSignal): Promise<void> {
+    const { port } = this.options
+    const nonce = randomBytes(32).toString('hex')
+    const { status, value } = await this.send('GET', `/v1/identity?nonce=${nonce}`, deadline, signal)
+    if (status !== 200 || value?.['proof'] !== identityProof(token, port, nonce)) {
+      throw unavailable(`the program on 127.0.0.1:${port} is not the MemKernel service of dataDir, so nothing was sent to it`)
+    }
+  }
+
+  /**
+   * One request; `value` is missing if the answer is not a JSON object.
+   * node:http rather than fetch: the global fetch may be routed through a proxy,
+   * and it sends browser headers that the service refuses.
+   */
+  private send(
+    method: string, path: string, deadline: AbortSignal, signal?: AbortSignal, token?: string, body?: object,
+  ): Promise<{ status: number | undefined; value: Record<string, unknown> | undefined }> {
+    const { port, timeoutMs } = this.options
+    const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body))
     return new Promise((resolve, reject) => {
       const fail = (error: Error): void => {
         if (signal?.aborted) reject(error)
@@ -95,9 +137,12 @@ export class MemKernelClient {
         else reject(unavailable(`cannot reach MemKernel on 127.0.0.1:${port} (start \`memkernel serve\`)`, error))
       }
       const req = request({
-        host: '127.0.0.1', port, path, method: 'POST', agent: false,
+        host: '127.0.0.1', port, path, method, agent: false,
         signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-        headers: { 'authorization': `Bearer ${token}`, 'content-type': 'application/json', 'content-length': data.length },
+        headers: {
+          ...token !== undefined && { 'authorization': `Bearer ${token}` },
+          ...data !== undefined && { 'content-type': 'application/json', 'content-length': data.length },
+        },
       }, (res) => {
         const chunks: Buffer[] = []
         let size = 0
@@ -108,18 +153,14 @@ export class MemKernelClient {
           else chunks.push(chunk)
         })
         res.on('end', () => {
-          if (res.statusCode !== 200) {
-            const hint = res.statusCode === 401 ? ' (token mismatch: check dataDir and port)' : ''
-            reject(unavailable(`MemKernel answered HTTP ${res.statusCode}${hint}`))
-            return
-          }
+          let value: unknown
           try {
-            const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-            if (typeof value !== 'object' || value === null) throw new TypeError('not an object')
-            resolve(value as Record<string, unknown>)
-          } catch (error) {
-            reject(unavailable('MemKernel sent an invalid answer', error))
+            value = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+          } catch {
+            // reported by the caller, after the status
           }
+          const isObject = typeof value === 'object' && value !== null
+          resolve({ status: res.statusCode, value: isObject ? value as Record<string, unknown> : undefined })
         })
       })
       req.on('error', fail)

@@ -64,6 +64,12 @@ Edit the notes in the draft, including what was tested and what was not, check t
 gh release edit v1.2.1 --draft=false
 ```
 
+Then update the install links in `README.md` and `README.zh-CN.md` on `main`. Copy the exact wheel names from the release, because a new version number alone is not enough: the `manylinux_2_XX` part of the Linux names (x86_64 and aarch64) is the glibc version that the binaries need and can change with the build machine.
+
+```bash
+gh release view v1.2.1 --json assets --jq '.assets[].name | select(endswith(".whl"))'
+```
+
 ## What CI does and does not test
 
 Each platform runs `test_capi` and `pytest`. It then installs the finished wheel in a clean environment, compiles `test_capi.c` against the finished SDK archive, and checks that no binary depends on a build path or an unexpected library.
