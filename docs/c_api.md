@@ -158,13 +158,13 @@ Initialize with `mk_model_provider_t prov = mk_model_provider_default();` and ch
 
 Three pre-tuned real-time voice configs live under [`configs/`](../configs/):
 
-| File | `k_cand` | `m_dense` | `k_one_hop_reserve` | `max_recalled_items` | `rerank_chunk_size` | Notes |
-|---|---:|---:|---:|---:|---:|---|
-| [`configs/voice_k32.json`](../configs/voice_k32.json) | 32 | 32 | 8 | 14 | 8 | Recommended GPU tier (`Q8_0`, ~1.7 GB VRAM) |
-| [`configs/voice_k16.json`](../configs/voice_k16.json) | 16 | 16 | 4 | 10 | 8 | Balanced GPU tier |
-| [`configs/voice_k8.json`](../configs/voice_k8.json) | 8 | 8 | 2 | 6 | 8 | Ultra-low-latency GPU or CPU AVX2 fallback |
+| File | `k_cand` | `max_recalled_items` | `rerank_chunk_size` | Notes |
+|---|---:|---:|---:|---|
+| [`configs/voice_k32.json`](../configs/voice_k32.json) | 32 | 14 | 8 | Recommended GPU tier (`Q8_0`, ~1.7 GB VRAM) |
+| [`configs/voice_k16.json`](../configs/voice_k16.json) | 16 | 10 | 8 | Balanced GPU tier |
+| [`configs/voice_k8.json`](../configs/voice_k8.json) | 8 | 6 | 8 | Ultra-low-latency GPU or CPU AVX2 fallback |
 
-**Critical invariant**: Always keep `k_one_hop_reserve < k_cand` (e.g. `k_cand / 4`) and `max_recalled_items <= k_cand`.
+**Critical invariant**: Always keep `max_recalled_items <= k_cand`. The store options `m_dense` and `k_one_hop_reserve` have no effect.
 
 ---
 

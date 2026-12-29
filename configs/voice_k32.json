@@ -1,9 +1,7 @@
 {
   "store": {
     "capacity_kb": 128,
-    "m_dense": 32,
     "k_cand": 32,
-    "k_one_hop_reserve": 8,
     "tau_rel": 0.05,
     "read_token_budget": 640,
     "low_water_online": 0.93,

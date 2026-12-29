@@ -228,28 +228,24 @@ def test_chat_stream_sse_and_async_ingest(tmp_path: Path):
 def test_voice_configs_invariants_and_webui_preserves_k_cand():
     root = Path(__file__).resolve().parents[1] / "configs"
     expected = [
-        ("voice_k32.json", 32, 8, 14),
-        ("voice_k16.json", 16, 4, 10),
-        ("voice_k8.json", 8, 2, 6),
+        ("voice_k32.json", 32, 14),
+        ("voice_k16.json", 16, 10),
+        ("voice_k8.json", 8, 6),
     ]
-    for fname, kc, hop, mr in expected:
+    for fname, kc, mr in expected:
         cfg = MemKernelConfig.from_file(root / fname)
         assert cfg.store.k_cand == kc
-        assert cfg.store.m_dense == kc
-        assert cfg.store.k_one_hop_reserve == hop
         assert cfg.session.max_recalled_items == mr
         assert cfg.session.max_recalled_items <= cfg.store.k_cand
         assert cfg.retrieval.rerank_chunk_size == 8
 
     with pytest.raises(ValueError):
-        StoreConfig(capacity_kb=128, k_cand=8, k_one_hop_reserve=8)
-    with pytest.raises(ValueError):
         MemKernelConfig(
-            store=StoreConfig(capacity_kb=128, k_cand=8, m_dense=8, k_one_hop_reserve=2),
+            store=StoreConfig(capacity_kb=128, k_cand=8),
             session=SessionConfig(max_recalled_items=12),
         )
 
-    # WebUI changing capacity_kb must preserve configured k_cand / m_dense / k_one_hop_reserve
+    # WebUI changing capacity_kb must preserve the configured k_cand
     vcfg = MemKernelConfig.from_file(root / "voice_k32.json")
     vcfg.llm.provider = "mock"
     vcfg.retrieval.backend = "cpu_hash"
@@ -257,6 +253,4 @@ def test_voice_configs_invariants_and_webui_preserves_k_cand():
     app.set_options(capacity_kb=64)
     assert app.config.store.capacity_kb == 64
     assert app.config.store.k_cand == 32
-    assert app.config.store.m_dense == 32
-    assert app.config.store.k_one_hop_reserve == 8
     app.mk_sess.close()
