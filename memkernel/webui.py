@@ -11,22 +11,32 @@ from __future__ import annotations
 
 import argparse
 import copy
-from dataclasses import replace
-import json
+import hmac
+import ipaddress
+import secrets
+import socket
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Optional
+from dataclasses import replace
+from http.server import ThreadingHTTPServer
+from typing import Any, Callable, Optional
+from urllib.parse import parse_qs, urlsplit
 
 from . import common as C
 from .config import MemKernelConfig, SessionConfig, StoreConfig
 from .docs import DocIndex
 from .embed import build_retrieval_stack
 from .llm import build_llm_client
+from .localhttp import LocalHandler, ServiceError
 from .session import MemKernelSession
 
 CODING_CALLER_SYS = (
     "Mode: Software Engineering Partner. Give crisp, directly runnable code/commands, "
     "strictly obey all user repository constraints and architecture rules, and cite exact file:line or error codes from logs."
+)
+# What `/api/options` can change: the parameters of `WebUIApp.set_options`.
+OPTIONS = (
+    "model", "mode", "persona_prompt", "capacity_kb", "window_k", "max_recalled_items", "profile_max_user",
+    "auto_sleep_enabled", "auto_sleep_min_turns", "auto_sleep_pressure",
 )
 
 
@@ -449,6 +459,7 @@ async function sendMsg(){
 function doSleep(){ return act(async () => (await api("/api/sleep", {})).state); }
 function doReset(){ return act(() => api("/api/reset", {})); }
 $("userBox").addEventListener("keydown", e=>{ if(e.key==="Enter" && !e.shiftKey){ e.preventDefault(); sendMsg(); }});
+history.replaceState(null, "", location.pathname);  // keeps the token out of the address bar
 refresh();
 </script>
 </body>
@@ -456,67 +467,103 @@ refresh();
 """
 
 
-def make_handler(app: WebUIApp):
-    class Handler(BaseHTTPRequestHandler):
-        def _send(self, code: int, body: bytes, ctype: str):
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+def is_loopback(host: str) -> bool:
+    """Returns whether only this computer can reach a server that listens on *host*."""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
 
-        def _json(self, code: int, obj: Any):
-            self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
-        def _read_body(self) -> dict:
-            n = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(n).decode("utf-8") if n else "{}"
-            return json.loads(raw) if raw.strip() else {}
+def make_handler(app: WebUIApp, token: Optional[str] = None):
+    """Returns the request handler class of the web UI.
 
-        def log_message(self, fmt, *args):
-            pass
+    Without a *token*, only requests addressed to this computer are answered. With one, every request
+    needs it: as `/?token=...` for the page, which then keeps it in a cookie, or as a bearer token.
+    """
+    class Handler(LocalHandler):
+        def _cookie_name(self) -> str:
+            return f"memkernel-ui-{self.server.server_address[1]}"  # cookies are shared by all ports of a host
+
+        def _is_token(self, value: str) -> bool:
+            return hmac.compare_digest(value.encode("utf-8", "replace"), token.encode("ascii"))
+
+        def _authorize(self, query: str) -> None:
+            host = self.headers.get("Host", "").lower()
+            if token is None:
+                # Names of other sites can point to this computer too (DNS rebinding).
+                name = urlsplit(f"//{host}").hostname or ""
+                if not is_loopback(name):
+                    raise ServiceError(403, "bad Host header")
+            else:
+                cookies = (c.strip().partition("=") for c in self.headers.get("Cookie", "").split(";"))
+                given = [value for name, _, value in cookies if name == self._cookie_name()]
+                given.append(self.headers.get("Authorization", "").removeprefix("Bearer "))
+                given += parse_qs(query).get("token", [])
+                if not any(self._is_token(g) for g in given):
+                    raise ServiceError(401, "open the address that `memkernel ui` printed, with its ?token=")
+            origin = self.headers.get("Origin")
+            if origin is not None and origin.lower() not in (f"http://{host}", f"https://{host}"):
+                raise ServiceError(403, "requests from other sites are not accepted")
+
+        def _page(self) -> None:
+            headers = {
+                "Content-Security-Policy": "frame-ancestors 'none'",  # no clicks through another site's page
+                "Referrer-Policy": "no-referrer",
+                "Cache-Control": "no-store",
+            }
+            if token is not None:
+                headers["Set-Cookie"] = f"{self._cookie_name()}={token}; Path=/; HttpOnly; SameSite=Strict"
+            self.send_bytes(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8", headers)
+
+        def _get(self, path: str) -> None:
+            if path in ("/", "/index.html"):
+                self._page()
+            elif path == "/api/state":
+                self.send_json(200, app.get_state())
+            elif path == "/api/usage":
+                self.send_json(200, app.get_usage())
+            else:
+                raise ServiceError(404, "not found")
+
+        def _post(self, path: str) -> None:
+            body = self.read_json()
+            if path == "/api/chat":
+                out = app.chat(
+                    body.get("user", ""),
+                    tool=body.get("tool", ""),
+                    compare_nomem=bool(body.get("compare_nomem", False)),
+                )
+            elif path == "/api/options":
+                out = app.set_options(**{name: body.get(name) for name in OPTIONS})
+            elif path == "/api/sleep":
+                out = app.sleep_new_day()
+            elif path == "/api/reset":
+                out = app.reset()
+            else:
+                raise ServiceError(404, "not found")
+            self.send_json(200, out)
+
+        def _serve(self, answer: Callable[[str], None]) -> None:
+            path, _, query = self.path.partition("?")
+            try:
+                try:
+                    self._authorize(query)
+                    answer(path)
+                except ServiceError as e:
+                    self.send_json(e.status, {"error": str(e)})
+                except OSError:
+                    raise
+                except Exception as e:
+                    self.send_json(400, {"error": str(e)})
+            except OSError:
+                pass  # the browser went away
 
         def do_GET(self):
-            if self.path in ("/", "/index.html"):
-                self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
-            elif self.path == "/api/state":
-                self._json(200, app.get_state())
-            elif self.path == "/api/usage":
-                self._json(200, app.get_usage())
-            else:
-                self._json(404, {"error": "not found"})
+            self._serve(self._get)
 
         def do_POST(self):
-            try:
-                body = self._read_body()
-                if self.path == "/api/chat":
-                    res = app.chat(
-                        body.get("user", ""),
-                        tool=body.get("tool", ""),
-                        compare_nomem=bool(body.get("compare_nomem", False)),
-                    )
-                    self._json(200, res)
-                elif self.path == "/api/options":
-                    self._json(200, app.set_options(
-                        model=body.get("model"),
-                        mode=body.get("mode"),
-                        persona_prompt=body.get("persona_prompt"),
-                        capacity_kb=body.get("capacity_kb"),
-                        window_k=body.get("window_k"),
-                        max_recalled_items=body.get("max_recalled_items"),
-                        profile_max_user=body.get("profile_max_user"),
-                        auto_sleep_enabled=body.get("auto_sleep_enabled"),
-                        auto_sleep_min_turns=body.get("auto_sleep_min_turns"),
-                        auto_sleep_pressure=body.get("auto_sleep_pressure"),
-                    ))
-                elif self.path == "/api/sleep":
-                    self._json(200, app.sleep_new_day())
-                elif self.path == "/api/reset":
-                    self._json(200, app.reset())
-                else:
-                    self._json(404, {"error": "not found"})
-            except Exception as e:
-                self._json(400, {"error": str(e)})
+            self._serve(self._post)
 
     return Handler
 
@@ -527,7 +574,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     ap.add_argument("--provider", default=None, help="Preset provider (openai_compatible|deepseek|llama_cpp|vllm|opencode_go|mock)")
     ap.add_argument("--capacity-kb", type=int, default=None, help="Physical memory capacity in KB (>= 32)")
     ap.add_argument("--model", default=None, help="Override LLM model")
-    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--host", default="127.0.0.1", help="Address to listen on. Other computers can reach any but the default, so it then needs the token in the printed address")
     ap.add_argument("--port", type=int, default=8847)
     ap.add_argument("--doc-facts", action="store_true", help="Prefer the facts of `memkernel docs facts` over loading sections")
     ap.add_argument("--docs", nargs="+", metavar="DIR", default=None, help="Answer from the Markdown docs in these folders too")
@@ -550,11 +597,16 @@ def main(argv: Optional[list[str]] = None) -> None:
         cfg.docs.facts = True
 
     app = WebUIApp(cfg, lazy_retrieval=(cfg.llm.provider == "mock"))
-    srv = ThreadingHTTPServer((args.host, args.port), make_handler(app))
+    token = None if is_loopback(args.host) else secrets.token_urlsafe(32)
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(app, token))
+    name = socket.gethostname() if args.host in ("", "0.0.0.0") else args.host
+    url = f"http://{name}:{srv.server_address[1]}/" + (f"?token={token}" if token else "")
     C.log(
-        f"MemKernel Glass-Box WebUI listening on http://{args.host}:{args.port} "
+        f"MemKernel Glass-Box WebUI listening on {url} "
         f"(provider={cfg.llm.provider}, model={cfg.llm.model}, capacity={cfg.store.capacity_kb} KB)"
     )
+    if token:
+        C.log("warning: other computers can reach this address, and the connection is not encrypted")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

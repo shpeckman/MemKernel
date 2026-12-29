@@ -9,6 +9,7 @@ from typing import Optional
 from . import common as C
 from .config import MemKernelConfig, StoreConfig
 from .doccheck import check_folders, print_report, report_json, write_folders
+from .docs import left_out
 from .llm import build_llm_client
 from .serve import add_arguments as add_serve_arguments, run as _cmd_serve
 from .session import MemKernelSession
@@ -75,6 +76,8 @@ def _cmd_chat(args) -> int:
         f"MemKernel REPL (capacity={cfg.store.capacity_kb} KB, model={cfg.llm.model}, "
         f"window_k={cfg.session.window_k}). Commands: /sleep /state /brief <task> /save <path> /quit"
     )
+    if sess.docs is not None and sess.docs.skipped:
+        print(left_out(sess.docs.skipped), file=sys.stderr)
     warned = 0
     saved = True
     try:
@@ -160,7 +163,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_ui.add_argument("--provider", default=None)
     p_ui.add_argument("--capacity-kb", type=int, default=None)
     p_ui.add_argument("--model", default=None)
-    p_ui.add_argument("--host", default="127.0.0.1")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Address to listen on. Other computers can reach any but the default, so it then needs the token in the printed address")
     p_ui.add_argument("--port", type=int, default=8847)
     p_ui.add_argument("--docs", nargs="+", metavar="DIR", default=None, help="Answer from the Markdown docs in these folders too")
 

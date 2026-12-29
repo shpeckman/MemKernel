@@ -24,7 +24,7 @@ import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
@@ -32,10 +32,10 @@ from . import common as C
 from .config import MemKernelConfig
 from .embed import build_retrieval_stack
 from .llm import build_llm_client
+from .localhttp import MAX_BODY, LocalHandler, ServiceError
 from .session import MemKernelSession
 
 DEFAULT_PORT = 8849
-MAX_BODY = 1024 * 1024
 MAX_TEXT = 64 * 1024
 MAX_QUERY = 2000
 MAX_QUEUE = 200
@@ -47,12 +47,6 @@ MAX_ATTEMPTS = 20
 MAX_BAD_REPLIES = 3
 # Tells clients that share the data directory to ask for `/v1/identity` before they send the token.
 PROOF_MARKER = "proves-identity"
-
-
-class ServiceError(Exception):
-    def __init__(self, status: int, message: str):
-        super().__init__(message)
-        self.status = status
 
 
 # ================================================================== Data directory, token & lock
@@ -477,22 +471,7 @@ class _Server(ThreadingHTTPServer):
 
 
 def make_server(service: MemoryService, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
-    class Handler(BaseHTTPRequestHandler):
-        timeout = 15
-        server_version = "memkernel"
-        sys_version = ""
-
-        def log_message(self, fmt, *args):
-            pass
-
-        def _reply(self, status: int, obj: dict[str, Any]) -> None:
-            data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
+    class Handler(LocalHandler):
         def _refuse_foreign(self) -> None:
             port = self.server.server_address[1]
             if self.headers.get("Host", "").lower() not in (f"127.0.0.1:{port}", f"localhost:{port}"):
@@ -511,44 +490,28 @@ def make_server(service: MemoryService, port: int = DEFAULT_PORT) -> ThreadingHT
                 raise ServiceError(400, "nonce must be 64 lowercase hex digits")
             return {"proof": identity_proof(service.token, self.server.server_address[1], nonce)}
 
-        def _body(self) -> dict[str, Any]:
-            if self.headers.get_content_type() != "application/json":
-                raise ServiceError(415, "Content-Type must be application/json")
-            length = self.headers.get("Content-Length", "")
-            if not (length.isascii() and length.isdigit()):
-                raise ServiceError(411, "Content-Length is required")
-            if int(length) > MAX_BODY:
-                raise ServiceError(413, f"body is larger than {MAX_BODY} bytes")
-            try:
-                body = json.loads(self.rfile.read(int(length)).decode("utf-8"))
-            except (ValueError, RecursionError):
-                raise ServiceError(400, "body is not valid JSON") from None
-            if not isinstance(body, dict):
-                raise ServiceError(400, "body must be a JSON object")
-            return body
-
         def _serve(self, method: str) -> None:
             try:
                 self._refuse_foreign()
                 path, _, query = self.path.partition("?")
                 if method == "GET" and path == "/v1/identity":
-                    self._reply(200, self._identity(query))
+                    self.send_json(200, self._identity(query))
                     return
                 self._authorize()
                 if self.path == "/v1/health":
                     out = service.health()
                 elif method == "POST":
-                    out = service.handle(self.path, self._body())
+                    out = service.handle(self.path, self.read_json())
                 else:
                     raise ServiceError(405, "use POST")
-                self._reply(200, out)
+                self.send_json(200, out)
             except ServiceError as e:
-                self._reply(e.status, {"error": str(e)})
+                self.send_json(e.status, {"error": str(e)})
             except OSError:
                 pass  # the client went away
             except Exception as e:
                 C.log(f"request failed: {self.path.split('?')[0]!r} ({type(e).__name__})")
-                self._reply(500, {"error": f"internal error ({type(e).__name__})"})
+                self.send_json(500, {"error": f"internal error ({type(e).__name__})"})
 
         def do_GET(self):
             self._serve("GET")
