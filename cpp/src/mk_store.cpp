@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <unordered_set>
@@ -695,6 +696,7 @@ StoreSnapshot Store::snapshot_bytes() const {
 void Store::restore_bytes(const StoreSnapshot & snap) {
     WriteGuard lk(*this);
     restore_bytes_unlocked(snap);
+    mutation_seq_.fetch_add(1, std::memory_order_release);
 }
 
 std::string Store::snapshot_hash() const {
@@ -1174,7 +1176,7 @@ std::optional<uint16_t> Store::find_or_create_entity_unlocked(const std::string 
         if ((ents_[eid].flags & kEfUsed) == 0) continue;
         active_eids.push_back(static_cast<uint16_t>(eid));
         if (norm_key(get_entity_name_unlocked(static_cast<uint16_t>(eid))) == key) {
-            ents_[eid].last_day = static_cast<uint16_t>(cur_day_);
+            ents_[eid].last_day = static_cast<uint16_t>(ts_day(now_unlocked()));
             return static_cast<uint16_t>(eid);
         }
     }
@@ -1237,7 +1239,7 @@ std::optional<uint16_t> Store::find_or_create_entity_unlocked(const std::string 
     }
 
     ents_[eid] = EntRec{
-        eid, canon, off, static_cast<uint8_t>(clean.size()), flags, 0, static_cast<uint16_t>(cur_day_)
+        eid, canon, off, static_cast<uint8_t>(clean.size()), flags, 0, static_cast<uint16_t>(ts_day(now_unlocked()))
     };
     return eid;
 }
@@ -1256,7 +1258,7 @@ bool Store::add_edge_unlocked(uint16_t ent_id, uint16_t item_id) {
             edges_[g] = EdgeRec{ent_id, item_id};
             ents_[ent_id].degree += 1;
             ents_[ent_id].flags |= kEfDirty;
-            ents_[ent_id].last_day = static_cast<uint16_t>(cur_day_);
+            ents_[ent_id].last_day = static_cast<uint16_t>(ts_day(now_unlocked()));
             return true;
         }
     }
@@ -1474,8 +1476,8 @@ std::tuple<int32_t, double, uint32_t> Store::eviction_key_unlocked(uint16_t iid,
     }
     const int32_t useful = items_[iid].useful_hits;
     const int32_t lits = items_[iid].lit_count;
-    const int32_t day_c = ts_day(items_[iid].created);
-    const int32_t day_h = ts_day(items_[iid].last_hit);
+    const int32_t day_c = day_of_unlocked(items_[iid].created);
+    const int32_t day_h = day_of_unlocked(items_[iid].last_hit);
     const int32_t age = std::max<int32_t>(0, cur_day_ - std::max(day_c, day_h));
 
     const double delta_struct =
@@ -1610,15 +1612,27 @@ int32_t Store::evict_to_low_water(std::optional<double> target_water) {
 // ================================================================ Writes
 void Store::advance_day(std::optional<int32_t> day) {
     WriteGuard lk(*this);
-    cur_day_ = day.has_value() ? std::max(cur_day_, *day) : (cur_day_ + 1);
+    const int32_t next = day.value_or(cur_day_ + (cur_day_ < std::numeric_limits<int32_t>::max() ? 1 : 0));
+    if (next <= cur_day_) return;  // the ticks of a day keep counting, so later facts stay later
+    const int32_t shift = first_day(next) - first_day(cur_day_);
+    if (shift > 0) {
+        auto shifted = [shift](uint32_t ts) { return pack_ts(ts_day(ts) - shift, ts_tick(ts)); };
+        for (auto & it : items_) {
+            if (it.status != static_cast<uint8_t>(ItemStatus::ACTIVE)) continue;
+            it.created = shifted(it.created);
+            it.last_hit = shifted(it.last_hit);
+        }
+        for (auto & e : ents_) e.last_day = static_cast<uint16_t>(std::max<int32_t>(0, e.last_day - shift));
+    }
+    cur_day_ = next;
     tick_ = 0;
     mutation_seq_.fetch_add(1, std::memory_order_release);
 }
 
 uint32_t Store::next_ts_unlocked() {
-    tick_ = (tick_ + 1u) & kTickMask;
+    tick_ = std::min(tick_ + 1u, kTickMask);
     mutation_seq_.fetch_add(1, std::memory_order_release);
-    return pack_ts(cur_day_, tick_);
+    return now_unlocked();
 }
 
 void Store::attach_index_vector_unlocked(uint16_t item_id, const std::string & text, const std::vector<float> * precomputed_vec) {
@@ -1854,6 +1868,7 @@ void Store::archive_item_unlocked(uint16_t item_id, uint32_t superseded_ts) {
     it.flags |= kIfHistory;
     it.last_hit = superseded_ts;
     it.useful_hits = 0;
+    mutation_seq_.fetch_add(1, std::memory_order_release);
     std::lock_guard<std::mutex> cl(cnt_mu_);
     counters_["archived_history"] += 1;
 }
@@ -1894,7 +1909,7 @@ bool Store::retire_item(uint16_t item_id, const std::string & expected_text, Ite
         items_[successor].useful_hits = static_cast<uint16_t>(
             std::min<uint32_t>(65535u, uint32_t(items_[successor].useful_hits) + items_[item_id].useful_hits));
     }
-    if (keeps_history_unlocked()) archive_item_unlocked(item_id, pack_ts(cur_day_, tick_));
+    if (keeps_history_unlocked()) archive_item_unlocked(item_id, now_unlocked());
     else delete_item_unlocked(item_id);
     {
         std::lock_guard<std::mutex> cl(cnt_mu_);
@@ -1917,7 +1932,7 @@ uint16_t Store::revise_item(
     if (new_iid == kNone16) return kNone16;
     items_[new_iid].created = old.created;  // the remaining part is as old as the original statement
     items_[new_iid].useful_hits = old.useful_hits;
-    if (keeps_history_unlocked()) archive_item_unlocked(item_id, pack_ts(cur_day_, tick_));
+    if (keeps_history_unlocked()) archive_item_unlocked(item_id, now_unlocked());
     else delete_item_unlocked(item_id);
     {
         std::lock_guard<std::mutex> cl(cnt_mu_);
@@ -1972,7 +1987,7 @@ uint16_t Store::supersede_items(
 
     const bool keep_history = (!is_merge) && keeps_history_unlocked();
     const std::string new_norm = norm_key(new_text);
-    const uint32_t sup_ts = pack_ts(cur_day_, tick_);
+    const uint32_t sup_ts = now_unlocked();
 
     for (uint16_t tid : valid_targets) {
         if (keep_history && !is_history_item_unlocked(tid)) {
@@ -2097,13 +2112,13 @@ std::vector<ActiveItemInfo> Store::active_items(bool include_history) const {
         info.src = meta_src(m);
         info.owner = meta_owner(m);
         info.tier = meta_tier(m);
-        info.day = ts_day(items_[iid].created);
+        info.day = day_of_unlocked(items_[iid].created);
         info.created = items_[iid].created;
         info.n_tokens = items_[iid].n_tokens;
         info.useful_hits = items_[iid].useful_hits;
         info.entities = item_entities_unlocked(uid);
         info.is_history = is_hist;
-        info.superseded_day = is_hist ? ts_day(items_[iid].last_hit) : 0;
+        info.superseded_day = is_hist ? day_of_unlocked(items_[iid].last_hit) : 0;
         out.push_back(std::move(info));
     }
     return out;
@@ -2559,7 +2574,7 @@ ReadResult Store::read(
                 auto tcit = item_text_cache_.find(iid);
                 cs.text = (tcit != item_text_cache_.end()) ? tcit->second : read_item_text_unlocked(iid);
                 cs.is_history = is_history_item_unlocked(iid);
-                cs.superseded_day = cs.is_history ? ts_day(items_[iid].last_hit) : 0;
+                cs.superseded_day = cs.is_history ? day_of_unlocked(items_[iid].last_hit) : 0;
                 cs.rr_doc = cs.is_history
                     ? ("[SUPERSEDED on day=" + std::to_string(cs.superseded_day) + "] " + cs.text)
                     : cs.text;
@@ -2569,7 +2584,7 @@ ReadResult Store::read(
                 cs.src = meta_src(m);
                 cs.owner = meta_owner(m);
                 cs.tier = meta_tier(m);
-                cs.day = ts_day(items_[iid].created);
+                cs.day = day_of_unlocked(items_[iid].created);
                 cs.created = items_[iid].created;
                 cs.n_tokens = items_[iid].n_tokens;
                 cs.dense = s_dense[p];
@@ -2803,7 +2818,7 @@ ReadResult Store::read(
 void Store::touch_hits(const std::vector<uint16_t> & item_ids) {
     if (item_ids.empty()) return;
     WriteGuard lk(*this);
-    const uint32_t ts = pack_ts(cur_day_, tick_);
+    const uint32_t ts = now_unlocked();
     for (uint16_t iid : item_ids) {
         if (iid < static_cast<uint16_t>(layout_.M) &&
             items_[iid].status == static_cast<uint8_t>(ItemStatus::ACTIVE) &&

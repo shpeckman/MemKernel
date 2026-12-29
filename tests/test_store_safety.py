@@ -1,15 +1,20 @@
 """Store writes either happen completely or leave the store as it was, and no model runs under the store lock."""
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from memkernel.config import StoreConfig
+from memkernel.config import MemKernelConfig, OpsConfig, StoreConfig
 from memkernel.embed import CharTokenizer, HashEmbedder
+from memkernel.llm import MockLLMBackend
+from memkernel.ops import NightlyConsolidator
+from memkernel.session import MemKernelSession
 from memkernel.store import MemKernelStore, StoreError, compute_layout
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -70,3 +75,108 @@ def test_longer_vectors_are_cut_per_text():
     got.write_items(texts)
     assert np.array_equal(got.idx_vecs, want.idx_vecs)
     assert [h.text for h in got.read("Rome")] == [h.text for h in want.read("Rome")]
+
+
+# ---------------------------------------------------------------- order and dates
+def _created(st: MemKernelStore, iid: int) -> int:
+    return int(st.items["created"][iid])
+
+
+def test_facts_of_one_day_keep_their_order():
+    st = _store()
+    ids = []
+    for text in ("The meeting is at 3 pm.", "The meeting is at 5 pm.", "The meeting is at 7 pm."):
+        st.advance_day(1)  # every turn names its day, also when it is still the same one
+        ids.append(st.write_item(text))
+    assert [_created(st, i) for i in ids] == sorted({_created(st, i) for i in ids})
+    st.advance_day(2)
+    assert (st.cur_day, st.tick) == (2, 0)
+    st.advance_day(1)
+    assert st.cur_day == 2
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("check", [False, True])
+def test_sleep_keeps_the_newer_of_two_facts_of_one_day(swap: bool, check: bool):
+    st = _store(64)
+    ids = []
+    for text in ("The deploy port is 8080.", "The deploy port is 9090."):
+        st.advance_day(1)
+        ids.append(st.write_item(text, entities=["deploy"]))
+    targets = ids[::-1] if swap else ids
+
+    def handler(msgs, kw):
+        if kw.get("schema_name") == "memkernel_sleep_ops":
+            return {"ops": [{"op": "SUPERSEDE", "target_ids": targets, "owner": "user", "tier": "durable",
+                             "entities": ["deploy"], "fact": "The deploy port is 9090."}]}
+        return {"verdicts": [{"new": 0, "old": i, "relation": "replaces", "remaining": ""} for i in ids]}
+
+    NightlyConsolidator(MockLLMBackend(handler=handler), OpsConfig(update_style_focus=False, conflict_check_enabled=check)).sleep(st, day=1)
+    assert [i["text"] for i in st.active_items(include_history=False)] == ["The deploy port is 9090."]
+
+
+def test_calendar_days_keep_their_dates(tmp_path: Path):
+    st = _store()
+    days = [20450, 20451, 20460, 20461]
+    for d in days:
+        st.advance_day(d)
+        st.write_item(f"The meeting of day {d} was short.")
+    st.save(tmp_path / "s.npz")
+    back = MemKernelStore.from_file(tmp_path / "s.npz", CharTokenizer(), HashEmbedder(), None)
+    for s in (st, back):
+        assert [i["day"] for i in s.active_items()] == days
+        assert sorted(h.day for h in s.read("meeting", token_budget=4000)) == days
+
+
+def test_facts_still_age_with_calendar_days():
+    st = _store()
+    st.advance_day(20450)
+    iid = st.write_item("The meeting was short.")
+    fresh = st._eviction_key(iid)[1]
+    st.advance_day(20480)
+    assert st._eviction_key(iid)[1] < 0.95 * fresh
+
+
+def test_dates_older_than_the_range_become_the_oldest_day():
+    st = _store()
+    first = st.write_item("User was born in Ghent.")
+    st.advance_day(3)
+    second = st.write_item("User moved to Bruges.")
+    st.advance_day(20251229)
+    last = st.write_item("User moved to Ostend.")
+    day = {i["item_id"]: i["day"] for i in st.active_items()}
+    assert day[first] == day[second] == 20251229 - 4095 and day[last] == 20251229
+    assert _created(st, first) <= _created(st, second) < _created(st, last)
+    st.verify_invariants()
+
+
+def test_prefetch_does_not_serve_a_fact_that_was_retired_since():
+    judging, answer = threading.Event(), threading.Event()
+
+    def handler(msgs, kw):
+        if "conflict" in str(kw.get("tag")):
+            judging.set()
+            assert answer.wait(20)
+            return {"verdicts": [{"new": 0, "old": 0, "relation": "replaces", "remaining": ""}]}
+        return {"ops": [{"op": "SUPERSEDE", "target_ids": [0], "src": "U", "owner": "user", "tier": "durable",
+                         "fact": "The deploy port is 9090.", "entities": ["deploy"], "turn_indices": [0]}]}
+
+    cfg = MemKernelConfig()
+    cfg.session.auto_sleep_enabled, cfg.session.window_k, cfg.ops.residual_audit_enabled = False, 0, False
+    s = MemKernelSession(MockLLMBackend(handler=handler), CharTokenizer(), HashEmbedder(), None, session_cfg=cfg.session,
+                         store_cfg=StoreConfig(capacity_kb=64, use_reranker=False), ops_cfg=cfg.ops, session_id="t")
+    try:
+        assert s.store.write_item("The deploy port is 8080.", entities=["deploy"]) == 0
+        s.ingest_turn("The deploy port is 9090.", assistant="ok")
+        writer = threading.Thread(target=s.flush)
+        writer.start()
+        assert judging.wait(20)
+        s.prefetch("What is the deploy port?")
+        s.wait_prefetch()
+        answer.set()
+        writer.join(20)
+        valid = [h["text"] for h in s.recall("What is the deploy port?")["hits"] if not h["is_history"]]
+    finally:
+        answer.set()
+        s.close()
+    assert valid == ["The deploy port is 9090."], json.dumps(valid)

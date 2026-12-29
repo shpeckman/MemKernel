@@ -2,6 +2,7 @@
 
 #include "mk_llama.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -142,6 +143,12 @@ inline uint32_t pack_ts(int32_t day, uint32_t tick) {
 
 inline int32_t ts_day(uint32_t ts) { return static_cast<int32_t>(ts >> kDayShift); }
 inline uint32_t ts_tick(uint32_t ts) { return ts & kTickMask; }
+
+// Returns the day that stored timestamps count from. It follows the current day, so any day numbers can be used.
+inline int32_t first_day(int32_t cur_day) {
+    constexpr int32_t kept = static_cast<int32_t>(kMaxDay);
+    return cur_day > kept ? cur_day - kept : 0;
+}
 
 const char * kind_name(ItemKind k);
 const char * src_name(ItemSrc s);
@@ -445,6 +452,8 @@ public:
     std::optional<uint16_t> evict_one(const std::unordered_set<uint16_t> & protect = {}, bool allow_core = true);
 
     // Writes
+    // Moves to a later day, by default the next one; an earlier or equal day changes nothing. Days are plain counts from
+    // any start. Dates more than kMaxDay days before the current day become that oldest day.
     void advance_day(std::optional<int32_t> day = std::nullopt);
     std::optional<uint16_t> find_or_create_entity(const std::string & raw_name, bool is_event = false);
     uint16_t write_item(
@@ -582,6 +591,8 @@ private:
     );
 
     uint32_t next_ts_unlocked();
+    uint32_t now_unlocked() const { return pack_ts(cur_day_ - first_day(cur_day_), tick_); }
+    int32_t day_of_unlocked(uint32_t ts) const { return first_day(cur_day_) + ts_day(ts); }
     void attach_index_vector_unlocked(uint16_t item_id, const std::string & text, const std::vector<float> * precomputed_vec = nullptr);
     uint16_t write_item_unlocked(
         const std::string & text,
