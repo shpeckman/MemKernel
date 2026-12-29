@@ -17,6 +17,7 @@ on:
       - "benchmarks/**"
       - "integrations/dsh/**"
       - "scripts/package_release.py"
+      - "scripts/licenses/**"
       - "pyproject.toml"
       - "setup.py"
       - "MANIFEST.in"

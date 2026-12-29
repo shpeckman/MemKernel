@@ -33,6 +33,7 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
+from collections.abc import Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,8 +52,10 @@ SYSTEM_LIBS = re.compile(
     r"(ld-linux-(x86-64|aarch64)|libc|libm|libdl|librt|libpthread|libstdc\+\+|libgcc_s)\.so\.\d+",
     re.IGNORECASE,
 )
-# Compiler runtimes that a system may lack: an asset gets the build machine's copy.
-RUNTIME_LIBS = re.compile(r"libgomp\.so\.\d+")
+# Compiler runtimes that a system may lack: an asset gets the build machine's copy and these licence texts.
+RUNTIME_LIBS = re.compile(r"libgomp\.so(\.\d+)+")
+RUNTIME_LICENSE = "GPL-3.0-or-later WITH GCC-exception-3.1"
+RUNTIME_LICENSE_DIR = "scripts/licenses/libgomp"
 CUDA_LIBS = re.compile(r"(cublas|cublasLt|cudart)64_\d+\.dll|nvcuda\.dll|lib(cudart|cublas|cublasLt|cuda)\.so\.\d+", re.IGNORECASE)
 
 
@@ -193,27 +196,46 @@ def core_library(args) -> Path:
     return path if path.is_file() else fail(f"{path} not found; pass --build-dir")
 
 
+def add_licenses(repo: Path, dst: Path, libraries: Iterable[str]) -> list[str]:
+    """Copies the licence texts of the compiler runtimes among `libraries` to `dst` and returns their paths in it."""
+    if not any(map(RUNTIME_LIBS.fullmatch, libraries)):
+        return []
+    texts = repo / RUNTIME_LICENSE_DIR
+    shutil.copytree(texts, dst / texts.name)
+    return sorted(f"{texts.name}/{p.name}" for p in texts.iterdir())
+
+
+def declare_licenses(metadata: Path, files: list[str]) -> None:
+    """Adds the licence of the bundled compiler runtimes, with its text `files`, to the METADATA of a wheel."""
+    if not files:
+        return
+    added = f" AND {RUNTIME_LICENSE}" + "".join(f"\nLicense-File: {name}" for name in files)
+    text, n = re.subn(r"^License-Expression: .+$", lambda m: m[0] + added, metadata.read_text(encoding="utf-8"), count=1, flags=re.MULTILINE)
+    metadata.write_bytes(text.encode()) if n else fail(f"{metadata} has no License-Expression")
+
+
 def build_wheel(args) -> Path:
     native = native_module(args)
     roots = [native] + ([core_library(args)] if WIN else [])
+    binaries = {root.name: root for root in roots} | collect(roots, args.llama_bin, cuda=False)
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         export_head(tmp / "src")
-        shutil.copy2(native, tmp / "src" / "memkernel" / native.name)
+        for name, path in binaries.items():  # setup.py stops when a library that _native needs is missing
+            shutil.copy2(path, tmp / "src" / "memkernel" / name)
         run(sys.executable, "-m", "pip", "wheel", "--quiet", "--no-deps", "-w", tmp, tmp / "src")
         tree = tmp / "tree"
         with zipfile.ZipFile(next(tmp.glob("*.whl"))) as zf:
             zf.extractall(tree)
 
         pkg = tree / "memkernel"
-        for root in roots:
-            copy_binary(root, pkg / root.name, SELF)
-        for name, path in collect(roots, args.llama_bin, cuda=False).items():
+        for name, path in binaries.items():
             copy_binary(path, pkg / name, SELF)
 
         tag = f"cp{sys.version_info[0]}{sys.version_info[1]}"
         tag = f"{tag}-{tag}-{platform_tag(pkg)}"
         info = next(tree.glob("*.dist-info"))
+        declare_licenses(info / "METADATA", add_licenses(tmp / "src", info / "licenses", binaries))
         (info / "WHEEL").write_bytes(f"Wheel-Version: 1.0\nGenerator: memkernel-release\nRoot-Is-Purelib: false\nTag: {tag}\n".encode())
 
         record = info / "RECORD"
@@ -242,7 +264,10 @@ def build_sdk(args) -> Path:
         if WIN:
             shutil.copy2(core.with_suffix(".lib"), top / "lib")
         copy_binary(native, top / "python" / native.name, SELF, f"{SELF}/../lib")
-        for path in collect([core, native], args.llama_bin, cuda=args.variant.startswith("cuda")).values():
+        libraries = collect([core, native], args.llama_bin, cuda=args.variant.startswith("cuda"))
+        export_head(Path(td) / "repo", RUNTIME_LICENSE_DIR)
+        add_licenses(Path(td) / "repo", top / "licenses", libraries)
+        for path in libraries.values():
             real = path.resolve()
             copy_binary(real, top / "lib" / real.name, SELF)
             for link in path.parent.iterdir():  # keep libggml.so -> libggml.so.1 -> libggml.so.1.3.0
@@ -313,6 +338,17 @@ def check_linkage(tree: Path, cuda: bool) -> None:
             fail("binaries have different deployment targets")
 
 
+def check_licenses(tree: Path) -> None:
+    """The licence texts of every packaged compiler runtime are in the package."""
+    if not any(RUNTIME_LIBS.fullmatch(p.name) for p in packaged_binaries(tree)):
+        return
+    texts = ROOT / RUNTIME_LICENSE_DIR
+    packaged = {p.name for p in tree.rglob(f"licenses/{texts.name}/*")}
+    missing = sorted({p.name for p in texts.iterdir()} - packaged)
+    if missing:
+        fail(f"{texts.name} is packaged without its licence: {', '.join(missing)}")
+
+
 def clean_env(cuda: bool) -> dict[str, str]:
     drop = {"PYTHONPATH", "PYTHONHOME", "MEMKERNEL_DLL_DIR", "LLAMA_CPP_BIN_DIR", "DYLD_LIBRARY_PATH"} | (set() if cuda else {"LD_LIBRARY_PATH"})
     return {k: v for k, v in os.environ.items() if k not in drop}
@@ -322,6 +358,7 @@ def check_wheel(wheel: Path, tmp: Path) -> None:
     with zipfile.ZipFile(wheel) as zf:
         zf.extractall(tmp / "tree")
     check_linkage(tmp / "tree", cuda=False)
+    check_licenses(tmp / "tree")
     if not wheel.name.endswith(f"-{(tag := platform_tag(tmp / 'tree'))}.whl"):
         fail(f"{wheel.name}: the binaries need the platform tag {tag}")
 
@@ -348,6 +385,7 @@ def check_sdk(archive: Path, tmp: Path) -> None:
     cuda = "-cuda" in archive.name
     env = clean_env(cuda)
     check_linkage(top, cuda)
+    check_licenses(top)
 
     dll_dirs = [lib := top / "lib"]
     if WIN and cuda:  # same lookup as memkernel/__init__.py

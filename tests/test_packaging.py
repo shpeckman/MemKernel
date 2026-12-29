@@ -167,3 +167,25 @@ def test_wheel_tag_names_the_newest_glibc_that_a_binary_needs(release, tmp_path,
     for name in symbols:
         (tmp_path / name).touch()
     assert release.platform_tag(tmp_path) == "manylinux_2_38_x86_64"
+
+
+@on_linux
+def test_openmp_runtime_is_shipped_with_its_licence(release, tmp_path):
+    texts = ["libgomp/COPYING.RUNTIME", "libgomp/COPYING3", "libgomp/NOTICE"]
+    metadata = tmp_path / "METADATA"
+    original = "Name: memkernel\nLicense-Expression: MIT\nLicense-File: LICENSE\n\nMIT\n"
+    metadata.write_text(original)
+    release.declare_licenses(metadata, release.add_licenses(ROOT, tmp_path / "licenses", ["libllama.so.1"]))
+    assert metadata.read_text() == original and not (tmp_path / "licenses").exists()
+    (tmp_path / "libllama.so.1").touch()
+    release.check_licenses(tmp_path)
+
+    (tmp_path / "libgomp.so.1.0.0").touch()
+    with pytest.raises(SystemExit, match="libgomp is packaged without its licence: COPYING.RUNTIME, COPYING3, NOTICE"):
+        release.check_licenses(tmp_path)
+    assert release.add_licenses(ROOT, tmp_path / "licenses", ["libllama.so.1", "libgomp.so.1"]) == texts
+    release.check_licenses(tmp_path)
+    assert "GNU GENERAL PUBLIC LICENSE" in (tmp_path / "licenses" / "libgomp" / "COPYING3").read_text()
+    release.declare_licenses(metadata, texts)
+    assert metadata.read_text().splitlines()[1:6] == [
+        "License-Expression: MIT AND GPL-3.0-or-later WITH GCC-exception-3.1", *(f"License-File: {t}" for t in texts), "License-File: LICENSE"]
