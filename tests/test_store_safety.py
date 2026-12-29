@@ -313,6 +313,50 @@ def test_no_model_runs_under_the_store_lock(write: str):
     assert not locked
 
 
+def test_a_write_survives_that_another_one_forgets_unused_names():
+    st, models, old = _with_old_fact(32)
+    words = ["q" + "".join(chr(ord("a") + n // 26**k % 26) for k in range(4)) for n in range(st.layout.E + 300)]
+    n_kept = st.layout.E + 256  # so many names keep their vectors, whether an entity has them or not
+    for word in words[:n_kept - 3]:
+        st.delete_item(st.write_item("User hums.", entities=[word]))
+    embeds = {text: (threading.Event(), threading.Event()) for text in ("User is tired.", "User has no allergies.")}
+
+    def embed_docs(texts, dim=128):
+        for reached, go_on in (embeds[t] for t in texts if t in embeds):
+            reached.set()
+            assert go_on.wait(20)
+        return HashEmbedder.embed_docs(models, texts, dim)
+
+    models.embed_docs = embed_docs
+    got: dict[str, object] = {}
+
+    def start(text: str, write) -> threading.Thread:
+        def run():
+            try:
+                got[text] = write()
+            except Exception as e:
+                got[text] = e
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        assert embeds[text][0].wait(20)
+        return t
+
+    def finish(text: str, t: threading.Thread):
+        embeds[text][1].set()
+        t.join(20)
+        return got[text]
+
+    buffer = start("User is tired.", lambda: st.write_item("User is tired.", tier="buffer", entities=words[n_kept:n_kept + 5]))
+    _fill(st)
+    replacement = start("User has no allergies.", lambda: st.supersede_items([old], "User has no allergies.", entities=[words[0]]))
+    before = st.snapshot_hash()
+    assert finish("User is tired.", buffer) == NONE16 and st.snapshot_hash() == before  # stores nothing, forgets names
+    new = finish("User has no allergies.", replacement)
+    assert isinstance(new, int), new
+    assert st.item_entities(new) == [words[0]] and OLD not in [i["text"] for i in st.active_items(include_history=False)]
+    st.verify_invariants()
+
+
 def test_first_write_after_load_embeds_the_known_names_in_batches(tmp_path: Path):
     st = _store(128)
     for i in range(70):

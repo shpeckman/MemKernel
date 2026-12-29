@@ -2243,8 +2243,9 @@ std::vector<uint16_t> Store::apply(
         if (mutation_seq() != planned_at) {
             plan = plan_unlocked(items, protect, accepted, decide);
             if (!plan) return std::vector<uint16_t>(items.size(), kNone16);
-            if (!missing_unlocked(items, *plan, fresh).empty()) continue;  // embed those without the lock, too
         }
+        // Another write may have brought names or dropped unused name vectors, which does not count as a change of the store.
+        if (!missing_unlocked(items, *plan, fresh).empty()) continue;  // embed those without the lock, too
         return commit_unlocked(items, *plan, fresh);
     }
 }
