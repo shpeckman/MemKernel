@@ -385,6 +385,50 @@ def test_a_write_survives_that_another_one_forgets_unused_names():
     st.verify_invariants()
 
 
+def _sleep_with_new_text(op: str, hook):
+    """Sleeps over two facts that the LLM joins into one with a new entity; `hook(store, call)` runs before each model call."""
+    models = _Models()
+    st = _store(64, tok=models, emb=models)
+    facts = ["The deploy runs on Mondays.", "The deploy runs on Mondays at noon."]
+    ids = [st.write_item(text, entities=["deploy"]) for text in facts]
+    ops = [{"op": op, "target_ids": ids, "owner": "user", "tier": "core", "entities": ["deploy", "Monday"],
+            "fact": "The deploy runs on Mondays at noon each week."}]
+    models.hook = lambda call: hook(st, call)
+    cfg = OpsConfig(update_style_focus=False, conflict_check_enabled=False)
+    report = NightlyConsolidator(MockLLMBackend(handler=lambda msgs, kw: {"ops": ops}), cfg).sleep(st, day=1)
+    models.hook = lambda call: None
+    st.verify_invariants()
+    return st, report, facts
+
+
+@pytest.mark.parametrize("op", ["MERGE", "SUPERSEDE"])
+def test_sleep_runs_no_model_under_the_store_lock(op: str):
+    calls: list[str] = []
+    locked: list[str] = []
+
+    def hook(st: MemKernelStore, call: str):
+        calls.append(call)
+        if not _pressure_within(st, 1.0):
+            locked.append(call)
+
+    st, report, _ = _sleep_with_new_text(op, hook)
+    assert {"embed_docs", "embed_names"} <= set(calls) and not locked
+    assert report["ops_applied"] == 1
+    (new,) = st.active_items(include_history=False)
+    assert new["text"] == "The deploy runs on Mondays at noon each week."
+    assert (new["src"], new["owner"], new["tier"], sorted(new["entities"])) == ("U", "user", "core", ["Monday", "deploy"])
+
+
+def test_sleep_reviews_a_cluster_again_after_a_model_error():
+    def hook(st: MemKernelStore, call: str):
+        if call == "embed_docs":
+            raise RuntimeError("model down")
+
+    st, report, facts = _sleep_with_new_text("MERGE", hook)
+    assert [i["text"] for i in st.active_items()] == facts and report["ops_applied"] == 0
+    assert len(st.dirty_canonical_clusters()) == 1
+
+
 def test_first_write_after_load_embeds_the_known_names_in_batches(tmp_path: Path):
     st = _store(128)
     for i in range(70):

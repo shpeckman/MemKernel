@@ -1430,6 +1430,36 @@ MicroBatchResult MicroBatchUpdater::process(
 }
 
 // ================================================================ NightlyConsolidator
+namespace {
+
+// Does the model work for the new text of a sleep operation. Returns nothing when the operation stores no text of its own
+// or when no store could hold it.
+std::optional<StagedItem> stage_sleep_text(Store & store, const json & op_d, const std::string & ent_name, bool conflict_check) {
+    if (!op_d.is_object()) return std::nullopt;
+    const std::string op = upper_ascii(op_d.contains("op") ? json_to_string_loose(op_d["op"]) : "");
+    if (op == "DROP" || (op == "SUPERSEDE" && conflict_check)) return std::nullopt;
+    const std::string fact = clean_text(op_d.contains("fact") ? json_to_string_loose(op_d["fact"]) : "");
+    if (fact.empty()) return std::nullopt;
+
+    const ItemOwner owner = op_d.contains("owner") ? parse_owner(op_d["owner"]) : ItemOwner::USER;
+    const ItemTier tier = op_d.contains("tier") ? parse_tier(op_d["tier"]) : ItemTier::DURABLE;
+    std::vector<std::string> ents;
+    if (op_d.contains("entities") && op_d["entities"].is_array()) {
+        for (const auto & e : op_d["entities"]) {
+            std::string ce = clean_text(json_to_string_loose(e));
+            if (!ce.empty()) ents.push_back(std::move(ce));
+        }
+    }
+    if (ents.empty()) ents.push_back(ent_name);
+    try {
+        return store.stage_item(fact, ItemKind::FACT, ItemSrc::U, owner, tier, ents);
+    } catch (const WriteRejectedError &) {
+        return std::nullopt;
+    }
+}
+
+}  // namespace
+
 NightlyConsolidator::NightlyConsolidator(std::shared_ptr<LLMClient> llm, const OpsConfig & cfg)
     : llm_(std::move(llm)), cfg_(cfg) {}
 
@@ -1501,6 +1531,16 @@ SleepResult NightlyConsolidator::sleep(
             }
             if ((*obj)["ops"].empty()) continue;
 
+            // The transaction locks out every reader, so the models see the new texts before it starts.
+            const json & ops = (*obj)["ops"];
+            std::vector<std::optional<StagedItem>> new_texts;
+            try {
+                for (const auto & op_d : ops) new_texts.push_back(stage_sleep_text(store, op_d, ent_name, cfg_.conflict_check_enabled));
+            } catch (...) {
+                unreviewed.insert(cid);
+                continue;
+            }
+
             const uint64_t staged_b = std::min<uint64_t>(store.layout().tx_bytes, static_cast<uint64_t>(total_src_bytes));
             std::unordered_set<uint16_t> alive_set(alive.begin(), alive.end());
             try {
@@ -1508,7 +1548,8 @@ SleepResult NightlyConsolidator::sleep(
                 std::unordered_set<uint16_t> consumed;
                 const auto & raw_items = store.raw_items();
 
-                for (const auto & op_d : (*obj)["ops"]) {
+                for (size_t oi = 0; oi < ops.size(); ++oi) {
+                    const json & op_d = ops[oi];
                     if (!op_d.is_object()) continue;
                     std::string op = upper_ascii(op_d.contains("op") ? json_to_string_loose(op_d["op"]) : "");
                     std::vector<uint16_t> tids;
@@ -1583,11 +1624,12 @@ SleepResult NightlyConsolidator::sleep(
                         }
                     }
 
-                    std::string fact = clean_text(op_d.contains("fact") ? json_to_string_loose(op_d["fact"]) : "");
-                    if (fact.empty()) {
+                    if (!new_texts[oi]) {
                         res.ops_rejected += 1;
                         continue;
                     }
+                    StagedItem & item = *new_texts[oi];
+                    const std::string fact = clean_text(json_to_string_loose(op_d["fact"]));
 
                     // Chronological freshness guard: block temporal-reversal SUPERSEDE
                     if (op == "SUPERSEDE" && tids.size() >= 2) {
@@ -1667,20 +1709,9 @@ SleepResult NightlyConsolidator::sleep(
                             continue;
                         }
                     }
-                    ItemOwner owner = op_d.contains("owner") ? parse_owner(op_d["owner"]) : ItemOwner::USER;
-                    ItemTier tier = op_d.contains("tier") ? parse_tier(op_d["tier"]) : ItemTier::DURABLE;
-                    std::vector<std::string> ents;
-                    if (op_d.contains("entities") && op_d["entities"].is_array()) {
-                        for (const auto & e : op_d["entities"]) {
-                            std::string ce = clean_text(json_to_string_loose(e));
-                            if (!ce.empty()) ents.push_back(std::move(ce));
-                        }
-                    }
-                    if (ents.empty()) ents.push_back(ent_name);
+                    item.rec.meta = pack_meta(eff_src, meta_owner(item.rec.meta), meta_tier(item.rec.meta));
 
-                    uint16_t nid = store.supersede_items(
-                        tids, fact, eff_src, owner, tier, ents, ItemKind::FACT, (op == "MERGE")
-                    );
+                    const uint16_t nid = store.supersede_items(tids, std::move(item), op == "MERGE");
                     for (uint16_t tid : tids) consumed.insert(tid);
                     if (nid != kNone16) {
                         consumed.insert(nid);
