@@ -648,7 +648,10 @@ def test_a_paid_whole_reply_to_a_stream_request_stops_all_requests(serve, billin
     assert (len(srv.requests), stats["n_live_calls"], stats["total_cost_usd"]) == (1, 1, 0.25)
 
 
-@pytest.mark.parametrize("usage", [{}, USAGE, {**USAGE, "opencode": {}}, {**USAGE, "opencode": {"billing_source": "go"}}])
+@pytest.mark.parametrize("usage", [
+    {}, USAGE, {**USAGE, "opencode": {}}, {**USAGE, "opencode": {"billing_source": "go"}},
+    {**USAGE, "cost": 0, "opencode": {"billing_source": None, "cost": None}},
+])
 def test_a_reply_without_billing_fields_fails_only_its_own_call(serve, billing_driver, tmp_path: Path, usage: dict):
     srv = serve(lambda h, n: h.send(reply("hi", usage if n == 1 else COVERED)))
     steps = billing_driver(srv.url, tmp_path / "audit.jsonl", 0, "chat", "chat", "chat")
@@ -661,6 +664,9 @@ def test_a_reply_without_billing_fields_fails_only_its_own_call(serve, billing_d
     {**USAGE, "opencode": {"cost": 0.25}},
     {**USAGE, "opencode": {"billing_source": "balance"}},
     {**USAGE, "opencode": {"billing_source": "go", "cost": 0.25}},
+    {**USAGE, "cost": "0.25"},
+    {**USAGE, "opencode": {"billing_source": "go", "cost": "0.25"}},
+    {**USAGE, "opencode": {"billing_source": ["balance"], "cost": 0.0}},
 ])
 def test_any_named_charge_stops_all_requests(serve, billing_driver, tmp_path: Path, usage: dict):
     srv = serve(lambda h, n: h.send(reply("hi", usage if n == 1 else COVERED)))

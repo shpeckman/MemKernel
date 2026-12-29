@@ -344,9 +344,14 @@ bool is_go_source(const std::string & billing_source) {
     return billing_source == "go" || billing_source == "go-plus";
 }
 
-// Returns whether a reply names a charge outside the plan. Missing fields name none.
-bool names_charge(const GoBillingInfo & bill) {
-    return bill.cost > 0.0 || (!bill.billing_source.empty() && !is_go_source(bill.billing_source));
+// Returns whether a usage object names a charge outside the plan. A missing field names none, an unreadable one does.
+bool names_charge(const json & usage) {
+    const json & oc = field(usage, "opencode");
+    for (const json * cost : {&field(oc, "cost"), &field(usage, "cost")}) {
+        if (!cost->is_null() && (!cost->is_number() || cost->get<double>() != 0.0)) return true;
+    }
+    const json & source = field(oc, "billing_source");
+    return !source.is_null() && source != json("") && !is_go_source(text_or(source, ""));
 }
 
 // ================================================================ Request headers
@@ -1079,7 +1084,7 @@ std::string LLMClient::find_billing_violation(const json & usage) {
         return "";
     } catch (const BillingViolationError & e) {
         // Missing fields are no sign of a charge: they fail this call, but the next reply may have them.
-        if (names_charge(read_go_billing(usage))) {
+        if (names_charge(usage)) {
             std::lock_guard<std::mutex> lk(mu_);
             if (billing_violation_.empty()) billing_violation_ = e.what();
         }
