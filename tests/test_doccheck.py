@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import warnings
 from pathlib import Path
 
 import pytest
@@ -289,6 +290,43 @@ def test_paid_facts_follow_a_doc(tmp_path, cfg, earlier):
     assert write_facts(new, llm, cfg).n_sections == 0 and not llm.calls
     known = FactFile.load(cfg.facts_dir, new.id)
     assert known.facts.keys() == new.fact_sections().keys() and not known.outdated
+
+
+@pytest.mark.parametrize("facts", [False, True])
+@pytest.mark.parametrize("gone", [True, False])
+def test_unused_notes_of_version_1_4_are_told_until_a_check(repo, cfg, facts, gone):
+    """The old file may be about another doc of the same name, so its notes are not shown, but their loss is told."""
+    old = FactFile.path(cfg.facts_dir, hashlib.sha256(b"sound/guide.md").hexdigest()[:8])
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps({"file": "sound/guide.md", "facts": {}, "outdated": {"seek_to": "was removed in abc1234"}}), encoding="utf-8")
+    if gone:
+        (repo / "player.cr").write_text((repo / "player.cr").read_text().replace("seek_to", "seek_at"))
+        _commit(repo, "rename seek")
+    cfg.facts = facts
+    question = "The limit of `Player#seek_to(time)` in sound"
+    told = r"outdated in sound/guide\.md: .*Run `memkernel docs check` once"
+    with pytest.warns(UserWarning, match=told):
+        assert "[outdated:" not in _index(repo, cfg).read(question).block
+    write_facts(_doc(repo), _llm(), cfg)
+    with pytest.warns(UserWarning, match=told):
+        _index(repo, cfg)
+    check_folders([str(repo)], cfg)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert ("[outdated: `seek_to`" in _index(repo, cfg).read(question).block) == gone
+        write_facts(_doc(repo), _llm(), cfg)
+        _index(repo, cfg)
+
+
+def test_notes_of_version_1_4_on_names_the_doc_dropped_are_not_told(repo, cfg):
+    old = FactFile.path(cfg.facts_dir, hashlib.sha256(b"sound/guide.md").hexdigest()[:8])
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps({"file": "sound/guide.md", "facts": {}, "outdated": {"rewind_all": "was removed"}}), encoding="utf-8")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _index(repo, cfg)
+    check_folders([str(repo)], cfg)
+    assert [p.name for p in old.parent.iterdir()] == [old.name]  # a check without a result writes no file
 
 
 def _cli(tmp_path: Path, cfg: DocsConfig, *args: str) -> int:

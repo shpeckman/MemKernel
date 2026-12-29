@@ -99,6 +99,7 @@ class FactFile:
     facts: dict[str, list[str]] = field(default_factory=dict)  # empty for a section that states none
     outdated: dict[str, str] = field(default_factory=dict)  # name -> what happened to it
     unfinished: list[str] = field(default_factory=list)  # keys of sections to ask again for what is missing
+    checked: bool = False  # whether a check has replaced the notes of version 1.4.0
 
     @staticmethod
     def path(folder: str, doc_id: str) -> Path:
@@ -108,7 +109,8 @@ class FactFile:
     def load(cls, folder: str, doc_id: str) -> "FactFile":
         try:
             data = json.loads(cls.path(folder, doc_id).read_text(encoding="utf-8"))
-            return cls(dict(data["facts"]), dict(data["outdated"]), list(data.get("unfinished", ())))
+            return cls(dict(data["facts"]), dict(data["outdated"]), list(data.get("unfinished", ())),
+                       data.get("checked") is True)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return cls()
 
@@ -125,11 +127,21 @@ class FactFile:
                 known.unfinished += [k for k in other.unfinished if k in keys and k not in known.unfinished]
         return known
 
+    def lacks_earlier_notes(self, folder: str, doc: Doc) -> bool:
+        """Whether version 1.4.0 left notes on names in `doc` that no check has replaced yet. They are not used,
+        because its files do not tell which of several docs with the same name they are about."""
+        if self.checked or self.outdated:
+            return False
+        earlier = self.load(folder, hashlib.sha256(doc.name.encode("utf-8")).hexdigest()[:8]).outdated
+        text = "\n".join(t for _, t in doc.sections) if earlier else ""
+        return any(mentions(text, name) for name in earlier)
+
     def save(self, folder: str, doc: Doc) -> None:
         path = self.path(folder, doc.id)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        data = {"file": doc.name, "facts": self.facts, "outdated": self.outdated, "unfinished": self.unfinished}
+        data = {"file": doc.name, "facts": self.facts, "outdated": self.outdated, "unfinished": self.unfinished,
+                "checked": self.checked}
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         tmp.replace(path)
 
@@ -461,11 +473,17 @@ class DocIndex:
             if stamp == self._stamp:
                 return False
             self._scan(found)
-            lines = {}
+            lines, unchecked = {}, []
             for d in self.files.values():
                 known = FactFile.of(self.cfg.facts_dir, d) if self.cfg.facts else FactFile.load(self.cfg.facts_dir, d.id)
                 lines[d.id] = d.lines(known.facts if self.cfg.facts else None)
                 self._outdated[d.id] = known.outdated
+                if first and known.lacks_earlier_notes(self.cfg.facts_dir, d):
+                    unchecked.append(d.name)
+            if unchecked:
+                warnings.warn(f"answers do not say which names are outdated in {', '.join(unchecked[:8])}"
+                              + (f" and {len(unchecked) - 8} more" if len(unchecked) > 8 else "")
+                              + ": the notes are from an earlier version. Run `memkernel docs check` once", stacklevel=3)
             self._prefix = self._render_all()
             if self._prefix:
                 self._store, self._owner, self._lines = None, {}, {}

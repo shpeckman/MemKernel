@@ -493,8 +493,8 @@ def check_folders(roots: Sequence[str], cfg: DocsConfig) -> dict[str, Any]:
             if doc is not None:
                 known = FactFile.of(cfg.facts_dir, doc)
                 notes = {o.name: o.note() for o in state.outdated}
-                if not state.unknown and notes != known.outdated:
-                    known.outdated = notes
+                if not state.unknown and (notes != known.outdated or known.lacks_earlier_notes(cfg.facts_dir, doc)):
+                    known.outdated, known.checked = notes, True
                     known.save(cfg.facts_dir, doc)
                 if known.facts:
                     cov = coverage(doc, known)
