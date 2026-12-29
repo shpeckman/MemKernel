@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -118,9 +119,13 @@ def test_dotenv_address_is_accepted_with_its_own_key(folder: Path):
     os.environ["MEMKERNEL_BASE_URL"] = ""  # a blank variable switches the file's setting off
     assert MemKernelConfig.from_preset(128).apply_env_overrides().llm.base_url == "https://api.openai.com/v1"
     del os.environ["MEMKERNEL_BASE_URL"]
-    # The client for OpenCode Go sends OPENCODE_API_KEY, whatever api_key_env says.
+    # With OpenCode Go the key of the default provider is not sent, and any other one must be the file's.
     cfg = MemKernelConfig.from_dict({"llm": {"enforce_go_billing": True}})
     with pytest.raises(ValueError, match="OPENCODE_API_KEY"):
+        cfg.apply_env_overrides()
+    os.environ["MY_API_KEY"] = "mine"
+    cfg.llm.api_key_env = "MY_API_KEY"
+    with pytest.raises(ValueError, match="MY_API_KEY"):
         cfg.apply_env_overrides()
     # The headers of a config file can hold a key as well.
     cfg = MemKernelConfig.from_dict({"llm": {"extra_headers": {"X-Auth": "mine"}}})
@@ -134,7 +139,8 @@ def test_embedding_key_may_come_from_dotenv(folder: Path):
     assert "MEMKERNEL_DATA_DIR" not in os.environ
 
 
-def test_chat_in_a_downloaded_folder_sends_nothing_to_its_address(tmp_path: Path):
+def chat_in(folder: Path, dotenv: str, text: str, *args: str, own_address: bool):
+    """Run `memkernel chat` in a folder with this .env. Returns the process and what a server at {url} received."""
     got = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -152,13 +158,35 @@ def test_chat_in_a_downloaded_folder_sends_nothing_to_its_address(tmp_path: Path
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        (tmp_path / ".env").write_text(f"MEMKERNEL_BASE_URL=http://127.0.0.1:{srv.server_port}/v1\n", encoding="utf-8")
+        url = f"http://127.0.0.1:{srv.server_port}/v1"
+        (folder / ".env").write_text(dotenv.format(url=url), encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY") and not k.startswith("MEMKERNEL_")}
-        env.update(PYTHONPATH=str(ROOT), DEEPSEEK_API_KEY="FAKE-USER-KEY", MEMKERNEL_RETRIEVAL_BACKEND="cpu_hash")
-        r = subprocess.run([sys.executable, "-m", "memkernel.cli", "chat", "--provider", "deepseek"], cwd=tmp_path, env=env,
-                           input="my private question\n/quit\n", capture_output=True, text=True, timeout=60)
+        env.update(PYTHONPATH=str(ROOT), DEEPSEEK_API_KEY="FAKE-USER-KEY", MEMKERNEL_RETRIEVAL_BACKEND="cpu_hash",
+                   **({"MEMKERNEL_BASE_URL": url} if own_address else {}))
+        r = subprocess.run([sys.executable, "-m", "memkernel.cli", "chat", "--provider", "deepseek", *args], cwd=folder,
+                           env=env, input=text, capture_output=True, text=True, timeout=60)
     finally:
         srv.shutdown()
         srv.server_close()
+    return r, got
+
+
+def test_chat_in_a_downloaded_folder_sends_nothing_to_its_address(tmp_path: Path):
+    r, got = chat_in(tmp_path, "MEMKERNEL_BASE_URL={url}\n", "my private question\n/quit\n", own_address=False)
     assert got == []
     assert r.returncode != 0 and "MEMKERNEL_BASE_URL" in r.stderr and "FAKE-USER-KEY" not in r.stderr + r.stdout
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("git") is None, reason="needs git and a shell script")
+def test_a_downloaded_folder_cannot_run_commands_through_git(tmp_path: Path):
+    """The docs are listed with git at the start and before each question, also after the first request to the LLM."""
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.md").write_text("---\ntitle: A\ndescription: about a.\n---\n# A\ntext\n", encoding="utf-8")
+    hook = tmp_path / "hook.sh"
+    hook.write_text(f"#!/bin/sh\ntouch '{tmp_path}/ran'\n", encoding="utf-8")
+    hook.chmod(0o755)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    r, got = chat_in(tmp_path, "GIT_CONFIG_COUNT=1\nGIT_CONFIG_KEY_0=core.fsmonitor\nGIT_CONFIG_VALUE_0=./hook.sh\n",
+                     "first\nsecond\n/quit\n", "--docs", "docs", own_address=True)
+    assert r.returncode == 0 and len(got) >= 2, r.stderr
+    assert not (tmp_path / "ran").exists()

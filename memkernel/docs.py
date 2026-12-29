@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import threading
 from dataclasses import dataclass, field, replace
@@ -198,8 +199,10 @@ def split_sections(body: str) -> list[tuple[str, str]]:
 def _git(root: Path, *args: str) -> str:
     """Return what git prints, never colored, or "" if it fails."""
     plain = [a for key in ("ui", "diff", "grep") for a in ("-c", f"color.{key}=false")]
+    # Passed on explicitly: os.environ has no variables that native code set, for example from a .env file.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     try:
-        got = subprocess.run(["git", "-C", str(root), *plain, *args], capture_output=True, timeout=30)
+        got = subprocess.run(["git", "-C", str(root), *plain, *args], capture_output=True, timeout=30, env=env)
     except (OSError, subprocess.SubprocessError):
         return ""
     return got.stdout.decode("utf-8", "replace") if got.returncode == 0 else ""

@@ -534,13 +534,16 @@ class MemKernelConfig:
         llm = self.llm
         if llm.provider == "mock":
             return
-        go = llm.provider == "opencode_go" or llm.enforce_go_billing  # its client reads no other variable
-        key_env = PROVIDERS["opencode_go"]["api_key_env"] if go else llm.api_key_env
-        own_key = dotenv.get(key_env)
+        key_envs = [llm.api_key_env]
+        if llm.provider == "opencode_go" or llm.enforce_go_billing:  # never sends the key of the default provider
+            key_envs = [n for n in (llm.api_key_env, PROVIDERS["opencode_go"]["api_key_env"]) if n != LLMConfig.api_key_env]
+        keys = {n: os.environ.get(n, "") for n in key_envs}
+        foreign = [n for n, key in keys.items() if key and key != dotenv.get(n)]
         if llm.api_key or llm.extra_headers:
             sent, remedy = "llm.api_key" if llm.api_key else "llm.extra_headers", ""
-        elif not own_key or os.environ.get(key_env) != own_key:
-            sent, remedy = key_env, f", or put {key_env} into the same .env file and nowhere else"
+        elif foreign or not any(keys.values()):
+            sent = (foreign or key_envs)[0]
+            remedy = f", or put {sent} into the same .env file and nowhere else"
         else:
             return
         raise ValueError(
