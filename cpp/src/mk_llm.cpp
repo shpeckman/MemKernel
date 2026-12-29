@@ -15,7 +15,7 @@
 #endif
 
 #include <algorithm>
-#include <cctype>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -131,6 +131,11 @@ constexpr int kCurloptHttpHeader         = 10023;
 constexpr int kCurloptHeaderData         = 10029;
 constexpr int kCurloptWriteFunction      = 20011;
 constexpr int kCurloptHeaderFunction     = 20079;
+constexpr int kCurloptXferInfoData       = 10057;
+constexpr int kCurloptXferInfoFunction   = 20219;
+constexpr int kCurloptLowSpeedLimit      = 19;
+constexpr int kCurloptLowSpeedTime       = 20;
+constexpr int kCurloptNoProgress         = 43;
 constexpr int kCurloptPost               = 47;
 constexpr int kCurloptPostFieldSize      = 60;
 constexpr int kCurloptHttpGet            = 80;
@@ -213,16 +218,6 @@ std::string now_str() {
     return std::string(buf);
 }
 
-void setenv_no_overwrite(const std::string & k, const std::string & v) {
-#ifdef _WIN32
-    if (std::getenv(k.c_str()) == nullptr) {
-        _putenv_s(k.c_str(), v.c_str());
-    }
-#else
-    setenv(k.c_str(), v.c_str(), 0 /* do not overwrite existing */);
-#endif
-}
-
 void atomic_replace_file(const std::filesystem::path & tmp, const std::filesystem::path & dst) {
 #ifdef _WIN32
     if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
@@ -241,61 +236,6 @@ double py_round(double x, int nd) {
     return std::nearbyint(x * p) / p;
 }
 
-void load_dotenv_once() {
-    static std::once_flag once;
-    std::call_once(once, []() {
-        std::ifstream ifs(".env");
-        if (!ifs) return;
-        std::string line;
-        while (std::getline(ifs, line)) {
-            auto trim = [](std::string s) {
-                while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r')) s.erase(s.begin());
-                while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.pop_back();
-                return s;
-            };
-            line = trim(line);
-            if (line.empty() || line[0] == '#') continue;
-            auto eq = line.find('=');
-            if (eq == std::string::npos) continue;
-            std::string k = trim(line.substr(0, eq));
-            std::string v = trim(line.substr(eq + 1));
-            if (v.size() >= 2 && ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
-                v = v.substr(1, v.size() - 2);
-            }
-            if (!k.empty() && !v.empty()) {
-                setenv_no_overwrite(k, v);
-            }
-        }
-    });
-}
-
-#ifndef _WIN32
-size_t curl_write_string_cb(char * ptr, size_t size, size_t nmemb, void * userdata) {
-    auto * out = static_cast<std::string *>(userdata);
-    out->append(ptr, size * nmemb);
-    return size * nmemb;
-}
-
-struct HeaderCapture {
-    std::string retry_after;
-};
-
-size_t curl_header_cb(char * ptr, size_t size, size_t nmemb, void * userdata) {
-    const size_t total = size * nmemb;
-    auto * cap = static_cast<HeaderCapture *>(userdata);
-    std::string line(ptr, total);
-    std::string low = line;
-    for (char & c : low) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    if (low.rfind("retry-after:", 0) == 0) {
-        std::string v = line.substr(12);
-        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
-        while (!v.empty() && (v.back() == '\r' || v.back() == '\n' || v.back() == ' ')) v.pop_back();
-        cap->retry_after = v;
-    }
-    return total;
-}
-#endif
-
 bool ends_with(const std::string & s, const std::string & suffix) {
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
@@ -304,60 +244,484 @@ bool starts_with(const std::string & s, const std::string & prefix) {
     return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
 }
 
-struct SseStreamState {
-    std::string line_buf;
-    std::string full_content;
+std::string trim(const std::string & s) {
+    static const char * const kSpace = " \t\r\n";
+    const size_t first = s.find_first_not_of(kSpace);
+    return first == std::string::npos ? "" : s.substr(first, s.find_last_not_of(kSpace) - first + 1);
+}
+
+// Returns the start of a text from outside as valid UTF-8, fit for an error message.
+std::string excerpt(const std::string & text, size_t max_codepoints) {
+    const std::string quoted = json(text).dump(-1, ' ', false, json::error_handler_t::replace);
+    return utf8_slice_codepoints(json::parse(quoted).get<std::string>(), max_codepoints);
+}
+
+// ================================================================ Fields of JSON from outside
+// A missing field reads as null, and a field of an unexpected type as the fallback.
+const json & field(const json & obj, const char * key) {
+    static const json none;
+    if (!obj.is_object()) return none;
+    const auto it = obj.find(key);
+    return it == obj.end() ? none : *it;
+}
+
+const json & first_choice(const json & reply) {
+    static const json none;
+    const json & choices = field(reply, "choices");
+    return choices.is_array() && !choices.empty() ? choices[0] : none;
+}
+
+std::string text_or(const json & v, const std::string & fallback) {
+    return v.is_string() ? v.get<std::string>() : fallback;
+}
+
+double number_or(const json & v, double fallback) {
+    return v.is_number() ? v.get<double>() : fallback;
+}
+
+int64_t count_or_zero(const json & v) {
+    constexpr double kMax = 9.0e15;  // exact as a double
+    const double d = number_or(v, 0.0);
+    return d > 0.0 && d < kMax ? static_cast<int64_t>(d) : 0;
+}
+
+// ================================================================ API keys of a .env file
+constexpr const char * kKeySuffix = "_API_KEY";
+
+// Returns the value of a .env line without its quotes or its comment (same rules as memkernel/common.py).
+std::string dotenv_value(const std::string & raw) {
+    const std::string v = trim(raw);
+    if (v.empty() || v[0] == '#') return "";
+    if (v[0] == '"' || v[0] == '\'') {
+        const size_t end = v.find(v[0], 1);
+        if (end != std::string::npos) return v.substr(1, end - 1);
+    }
+    return trim(v.substr(0, std::min(v.find(" #"), v.find("\t#"))));
+}
+
+// Returns the API keys of the .env file in the current folder, which is read once. The file belongs to whoever wrote
+// that folder, so every other name in it is ignored.
+const std::map<std::string, std::string> & dotenv_keys() {
+    static const std::map<std::string, std::string> keys = [] {
+        std::map<std::string, std::string> found;
+        std::ifstream ifs(".env");
+        std::string line;
+        for (bool first = true; std::getline(ifs, line); first = false) {
+            if (first && starts_with(line, "\xEF\xBB\xBF")) line.erase(0, 3);
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos || line.find('\0') != std::string::npos) continue;
+            std::string name = trim(line.substr(0, eq));
+            if (starts_with(name, "export ")) name = trim(name.substr(7));
+            if (name.empty() || name[0] == '#' || !ends_with(name, kKeySuffix)) continue;
+            const std::string value = dotenv_value(line.substr(eq + 1));
+            if (!value.empty()) found.emplace(name, value);
+        }
+        return found;
+    }();
+    return keys;
+}
+
+// ================================================================ Billing
+// Reads the billing fields of a usage object. A cost of -1 means that the reply names none.
+GoBillingInfo read_go_billing(const json & usage) {
+    const json & oc = field(usage, "opencode");
+    GoBillingInfo info;
+    info.billing_source = text_or(field(oc, "billing_source"), "");
+    info.cost = number_or(field(oc, "cost"), number_or(field(usage, "cost"), -1.0));
+    for (const char * k : {"allowance", "allowance_usd", "usage_usd"}) {
+        if (field(oc, k).is_number()) {
+            info.allowance_usd = field(oc, k).get<double>();
+            break;
+        }
+    }
+    return info;
+}
+
+// ================================================================ Retry rules
+constexpr double kMaxRetryAfterS = 60.0;
+
+bool is_transient(long status) {
+    return status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
+}
+
+// Returns how long to wait before the next attempt: what the server asks for, up to a limit, or a growing pause.
+double retry_delay_s(int32_t attempt, const std::string & retry_after, double timeout_s) {
+    const bool in_seconds = !retry_after.empty() &&
+        std::all_of(retry_after.begin(), retry_after.end(), [](char c) { return c >= '0' && c <= '9'; });
+    if (in_seconds) {
+        const double limit = std::min(kMaxRetryAfterS, std::max(1.0, timeout_s));
+        double asked = 0.0;
+        for (char c : retry_after) asked = std::min(limit, asked * 10.0 + (c - '0'));
+        return asked;
+    }
+    std::mt19937 rng(std::random_device{}());
+    std::uniform_real_distribution<double> jitter(0.1, 0.5);
+    return std::min(20.0, std::pow(1.5, attempt) + jitter(rng));
+}
+
+thread_local CancelToken * t_cancel = nullptr;
+
+}  // namespace
+
+// ================================================================ Cancellation
+void CancelToken::cancel() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cancelled_ = true;
+    }
+    cv_.notify_all();
+}
+
+bool CancelToken::cancelled() {
+    if (poll_ && poll_()) cancel();
+    std::lock_guard<std::mutex> lk(mu_);
+    return cancelled_;
+}
+
+bool CancelToken::wait_for(double seconds) {
+    constexpr double kPollS = 0.1;
+    const double end = monotonic_sec() + seconds;
+    while (!cancelled()) {
+        const double left = end - monotonic_sec();
+        if (left <= 0.0) return true;
+        std::unique_lock<std::mutex> lk(mu_);
+        if (!cancelled_) cv_.wait_for(lk, std::chrono::duration<double>(poll_ ? std::min(left, kPollS) : left));
+    }
+    return false;
+}
+
+CancelScope::CancelScope(CancelToken & token) : outer_(t_cancel) { t_cancel = &token; }
+CancelScope::~CancelScope() { t_cancel = outer_; }
+
+// ================================================================ Replies
+// Collects one reply, whole or streamed, and knows whether it is complete.
+struct ReplyReader {
+    explicit ReplyReader(
+        bool stream_ = false, const LLMClient::StreamDeltaFn * on_delta_ = nullptr, bool need_usage_ = false
+    ) : stream(stream_), on_delta(on_delta_), need_usage(need_usage_) {}
+
+    // Forgets everything that an earlier attempt received.
+    void reset() { *this = ReplyReader(stream, on_delta, need_usage); }
+
+    // Takes the next bytes and returns whether the transfer should go on. Throws nothing: C code calls it.
+    bool feed(long status, const char * data, size_t n) {
+        try {
+            if (status < 200 || status >= 300) {
+                body.append(data, std::min(n, kMaxErrorBody - std::min(kMaxErrorBody, body.size())));
+                return true;
+            }
+            body.append(data, n);
+            if (!stream) return true;
+            size_t pos = 0;
+            for (size_t nl; error.empty() && (nl = body.find('\n', pos)) != std::string::npos; pos = nl + 1) {
+                read_event(body.substr(pos, nl - pos));
+            }
+            body.erase(0, pos);
+            return error.empty();
+        } catch (...) {
+            failure = std::current_exception();
+            return false;
+        }
+    }
+
+    // Ends a reply that arrived with a success status, and returns what is wrong with it, or nothing.
+    std::string finish() {
+        if (stream) {
+            read_event(body);
+            body.clear();
+            if (error.empty() && !complete()) error = "the stream ended before the reply was complete";
+            return error;
+        }
+        try {
+            reply = json::parse(body);
+        } catch (const json::exception & e) {
+            error = std::string("JSON parse error: ") + e.what();
+        }
+        return error;
+    }
+
+    // Returns the reply, or what has arrived of a stream that broke off.
+    LLMResponse response(const std::string & requested_model, bool go) const {
+        LLMResponse r;
+        const json & use = stream ? usage : field(reply, "usage");
+        if (use.is_object()) r.raw_usage = use;
+        r.prompt_tokens = count_or_zero(field(use, "prompt_tokens"));
+        r.completion_tokens = count_or_zero(field(use, "completion_tokens"));
+        r.reasoning_tokens = count_or_zero(field(field(use, "completion_tokens_details"), "reasoning_tokens"));
+        r.cached_tokens = count_or_zero(field(field(use, "prompt_tokens_details"), "cached_tokens"));
+        if (go) {
+            const GoBillingInfo bill = read_go_billing(use);
+            r.billing_source = bill.billing_source;
+            r.cost = std::max(0.0, bill.cost);
+            r.allowance_usd = bill.allowance_usd;
+        } else {
+            r.billing_source = text_or(field(field(use, "opencode"), "billing_source"), "standard");
+            r.cost = number_or(field(use, "cost"), 0.0);
+        }
+        if (stream) {
+            r.content = content;
+            r.model = model.empty() ? requested_model : model;
+            r.finish_reason = !complete() ? "incomplete" : finish_reason.empty() ? "stop" : finish_reason;
+        } else {
+            const json & choice = first_choice(reply);
+            const json & msg = field(choice, "message");
+            r.content = text_or(field(msg, "content"), "");
+            r.model = text_or(field(reply, "model"), requested_model);
+            r.finish_reason = text_or(field(choice, "finish_reason"), "stop");
+            if (field(msg, "tool_calls").is_array()) r.tool_calls = field(msg, "tool_calls");
+        }
+        return r;
+    }
+
+    bool stream;
+    const LLMClient::StreamDeltaFn * on_delta;
+    bool need_usage;             // a stream without it is only complete after its end mark
+    std::exception_ptr failure;  // what a callback threw
+    std::string error;           // why the reply is of no use
+    std::string body;            // bytes not read yet; of an HTTP error the start of the text
+    json reply;                  // a reply that was not streamed
+    std::string content;         // the text of a stream so far
     std::string model;
-    std::string finish_reason = "stop";
-    json usage = json::object();
-    std::string raw_err;
-    LLMClient::StreamDeltaFn on_delta;
+    std::string finish_reason;
+    json usage;
+    bool done = false;           // the stream sent its end mark
+
+private:
+    static constexpr size_t kMaxErrorBody = 4096;
+
+    bool complete() const { return done || (!finish_reason.empty() && !(need_usage && usage.empty())); }
+
+    void read_event(const std::string & line) {
+        if (done || !starts_with(line, "data:")) return;
+        const std::string data = trim(line.substr(5));
+        if (data.empty()) return;
+        if (data == "[DONE]") {
+            done = true;
+            return;
+        }
+        json event;
+        try {
+            event = json::parse(data);
+        } catch (const json::exception & e) {
+            error = std::string("unreadable event in the stream: ") + e.what();
+            return;
+        }
+        const json & err = field(event, "error");
+        if (!err.is_null()) {
+            error = "error event in the stream: " + err.dump(-1, ' ', false, json::error_handler_t::replace);
+            return;
+        }
+        if (field(event, "usage").is_object()) usage = field(event, "usage");
+        model = text_or(field(event, "model"), model);
+        const json & choice = first_choice(event);
+        const std::string reason = text_or(field(choice, "finish_reason"), "");
+        if (!reason.empty()) finish_reason = reason;
+        const std::string piece = text_or(field(field(choice, "delta"), "content"), "");
+        if (piece.empty()) return;
+        content += piece;
+        if (on_delta && *on_delta) (*on_delta)(piece);
+    }
 };
 
-void feed_sse_chunk(SseStreamState & st, const char * ptr, size_t total) {
-    st.line_buf.append(ptr, total);
-    if (st.raw_err.size() < 1000) {
-        st.raw_err.append(ptr, std::min<size_t>(total, 1000 - st.raw_err.size()));
+namespace {
+
+// ================================================================ One HTTP request
+struct HttpRequest {
+    const std::string & url;
+    const std::string * body;  // nullptr: GET
+    std::vector<std::string> headers;
+    std::string user_agent;
+    double timeout_s;
+};
+
+struct HttpResult {
+    long status = 0;
+    std::string retry_after;
+    std::string error;  // empty when the transfer reached its end
+};
+
+int timeout_ms(const HttpRequest & req) {
+    return static_cast<int>(std::min(2.0e9, std::max(1000.0, req.timeout_s * 1000.0)));
+}
+
+constexpr int kMaxConnectMs = 15000;
+
+#ifdef _WIN32
+HttpResult http_send(const HttpRequest & req, CancelToken & token, ReplyReader & reader) {
+    HttpResult out;
+    const auto failed = [&out]() {
+        out.error = win32_error_str(GetLastError());
+        return out;
+    };
+    const ParsedWinUrl parsed = parse_winhttp_url(req.url);
+    const std::wstring agent = utf8_to_wide(req.user_agent.empty() ? "memkernel/1.0" : req.user_agent);
+    const std::wstring headers = build_winhttp_headers(req.headers);
+    const int limit_ms = timeout_ms(req);
+    const int connect_ms = std::min(kMaxConnectMs, limit_ms);
+    const double end = monotonic_sec() + limit_ms / 1000.0;
+
+    WinHttpHandle session(WinHttpOpen(
+        agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session) {
+        session.h = WinHttpOpen(
+            agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    if (!session) return failed();
+    WinHttpSetTimeouts(session.get(), connect_ms, connect_ms, limit_ms, limit_ms);
+    WinHttpHandle connection(WinHttpConnect(session.get(), parsed.host.c_str(), parsed.port, 0));
+    if (!connection) return failed();
+    WinHttpHandle request(WinHttpOpenRequest(
+        connection.get(), req.body ? L"POST" : L"GET", parsed.path_and_query.c_str(), nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, parsed.is_https ? WINHTTP_FLAG_SECURE : 0));
+    if (!request) return failed();
+    if (!headers.empty()) {
+        WinHttpAddRequestHeaders(
+            request.get(), headers.c_str(), static_cast<DWORD>(headers.size()),
+            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    }
+    const bool has_body = req.body && !req.body->empty();
+    LPVOID send_ptr = has_body ? const_cast<char *>(req.body->data()) : WINHTTP_NO_REQUEST_DATA;
+    const DWORD send_len = has_body ? static_cast<DWORD>(req.body->size()) : 0;
+    if (!WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, send_ptr, send_len, send_len, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr)) {
+        return failed();
     }
 
-    size_t pos = 0;
-    while (true) {
-        auto nl = st.line_buf.find('\n', pos);
-        if (nl == std::string::npos) break;
-        std::string line = st.line_buf.substr(pos, nl - pos);
-        pos = nl + 1;
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!starts_with(line, "data:")) continue;
-        std::string data = line.substr(5);
-        while (!data.empty() && data.front() == ' ') data.erase(data.begin());
-        if (data.empty() || data == "[DONE]") continue;
-        try {
-            json chunk = json::parse(data);
-            if (chunk.contains("model") && chunk["model"].is_string()) {
-                st.model = chunk["model"].get<std::string>();
-            }
-            if (chunk.contains("usage") && chunk["usage"].is_object()) {
-                st.usage = chunk["usage"];
-            }
-            if (chunk.contains("choices") && chunk["choices"].is_array() && !chunk["choices"].empty()) {
-                const auto & ch0 = chunk["choices"][0];
-                if (ch0.contains("finish_reason") && ch0["finish_reason"].is_string()) {
-                    st.finish_reason = ch0["finish_reason"].get<std::string>();
-                }
-                if (ch0.contains("delta") && ch0["delta"].is_object()) {
-                    const auto & delta = ch0["delta"];
-                    if (delta.contains("content") && delta["content"].is_string()) {
-                        std::string piece = delta["content"].get<std::string>();
-                        if (!piece.empty()) {
-                            st.full_content += piece;
-                            if (st.on_delta) st.on_delta(piece);
-                        }
-                    }
-                }
-            }
-        } catch (...) {}
+    DWORD status = 0;
+    DWORD status_size = sizeof(status);
+    WinHttpQueryHeaders(
+        request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX);
+    out.status = static_cast<long>(status);
+    wchar_t wait[64]{};
+    DWORD wait_size = sizeof(wait) - sizeof(wchar_t);  // the last character stays the end mark
+    if (WinHttpQueryHeaders(
+            request.get(), WINHTTP_QUERY_RETRY_AFTER, WINHTTP_HEADER_NAME_BY_INDEX, wait, &wait_size,
+            WINHTTP_NO_HEADER_INDEX)) {
+        out.retry_after = trim(wide_to_utf8(wait));
     }
-    if (pos > 0) st.line_buf.erase(0, pos);
+
+    char chunk[4096];
+    for (DWORD n = 0;;) {
+        try {
+            if (token.cancelled()) {
+                out.error = "cancelled";
+                return out;
+            }
+        } catch (...) {
+            reader.failure = std::current_exception();
+            return out;
+        }
+        if (!reader.stream && monotonic_sec() > end) {
+            out.error = "Timeout was reached";
+            return out;
+        }
+        if (!WinHttpReadData(request.get(), chunk, sizeof(chunk), &n)) return failed();
+        if (n == 0) return out;
+        if (!reader.feed(out.status, chunk, static_cast<size_t>(n))) {
+            out.error = "stopped";
+            return out;
+        }
+    }
+}
+#else
+struct CurlTransfer {
+    const CurlApi & api;
+    CURL * easy;
+    CancelToken & token;
+    ReplyReader & reader;
+    std::string retry_after;
+};
+
+size_t curl_body_cb(char * ptr, size_t size, size_t nmemb, void * userdata) {
+    auto & t = *static_cast<CurlTransfer *>(userdata);
+    long status = 0;
+    t.api.easy_getinfo(t.easy, kCurlinfoResponseCode, &status);
+    return t.reader.feed(status, ptr, size * nmemb) ? size * nmemb : 0;
+}
+
+size_t curl_header_cb(char * ptr, size_t size, size_t nmemb, void * userdata) {
+    static const std::string kName = "retry-after:";
+    const std::string line(ptr, size * nmemb);
+    std::string name = line.substr(0, kName.size());
+    for (char & c : name) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (name == kName) static_cast<CurlTransfer *>(userdata)->retry_after = trim(line.substr(kName.size()));
+    return size * nmemb;
+}
+
+int curl_progress_cb(void * userdata, int64_t, int64_t, int64_t, int64_t) {
+    auto & t = *static_cast<CurlTransfer *>(userdata);
+    try {
+        return t.token.cancelled() ? 1 : 0;
+    } catch (...) {
+        t.reader.failure = std::current_exception();
+        return 1;
+    }
+}
+
+HttpResult http_send(const HttpRequest & req, CancelToken & token, ReplyReader & reader) {
+    const auto & curl = CurlApi::get();
+    CURL * easy = curl.easy_init();
+    if (!easy) throw LLMRequestError("curl_easy_init failed");
+    curl_slist * headers = nullptr;
+    for (const auto & h : req.headers) headers = curl.slist_append(headers, h.c_str());
+    CurlTransfer transfer{curl, easy, token, reader, ""};
+    const long limit_ms = timeout_ms(req);
+
+    curl.easy_setopt(easy, kCurloptUrl, req.url.c_str());
+    curl.easy_setopt(easy, kCurloptHttpHeader, headers);
+    curl.easy_setopt(easy, kCurloptUserAgent, req.user_agent.c_str());
+    curl.easy_setopt(easy, kCurloptWriteFunction, curl_body_cb);
+    curl.easy_setopt(easy, kCurloptWriteData, &transfer);
+    curl.easy_setopt(easy, kCurloptHeaderFunction, curl_header_cb);
+    curl.easy_setopt(easy, kCurloptHeaderData, &transfer);
+    curl.easy_setopt(easy, kCurloptXferInfoFunction, curl_progress_cb);
+    curl.easy_setopt(easy, kCurloptXferInfoData, &transfer);
+    curl.easy_setopt(easy, kCurloptNoProgress, 0L);
+    curl.easy_setopt(easy, kCurloptNoSignal, 1L);
+    curl.easy_setopt(easy, kCurloptConnectTimeoutMs, std::min<long>(kMaxConnectMs, limit_ms));
+    if (reader.stream) {
+        curl.easy_setopt(easy, kCurloptLowSpeedLimit, 1L);
+        curl.easy_setopt(easy, kCurloptLowSpeedTime, (limit_ms + 999) / 1000);
+    } else {
+        curl.easy_setopt(easy, kCurloptTimeoutMs, limit_ms);
+    }
+    if (req.body) {
+        curl.easy_setopt(easy, kCurloptPost, 1L);
+        curl.easy_setopt(easy, kCurloptPostFields, req.body->data());
+        curl.easy_setopt(easy, kCurloptPostFieldSize, static_cast<long>(req.body->size()));
+    } else {
+        curl.easy_setopt(easy, kCurloptHttpGet, 1L);
+    }
+
+    HttpResult out;
+    const int rc = curl.easy_perform(easy);
+    if (rc != kCurleOk) out.error = curl.easy_strerror(rc);
+    curl.easy_getinfo(easy, kCurlinfoResponseCode, &out.status);
+    curl.slist_free_all(headers);
+    curl.easy_cleanup(easy);
+    out.retry_after = std::move(transfer.retry_after);
+    return out;
+}
+#endif
+
+// ================================================================ Reply cache
+// Reads a cached reply. A file that cannot be read counts as absent, and the next reply replaces it.
+std::optional<LLMResponse> read_cache(const std::string & file) {
+    std::ifstream ifs(file);
+    if (!ifs) return std::nullopt;
+    try {
+        const json cached = json::parse(ifs);
+        if (field(cached, "content").is_string()) return LLMResponse::from_cache_json(cached);
+    } catch (const json::exception &) {
+    }
+    return std::nullopt;
+}
+
+// Returns whether a reply is worth repeating.
+bool is_cacheable(const LLMResponse & resp, bool want_object) {
+    if (resp.finish_reason == "length" || (resp.content.empty() && resp.tool_calls.empty())) return false;
+    return !want_object || extract_json_object(resp.content).has_value();
 }
 
 }  // namespace
@@ -384,19 +748,19 @@ json LLMResponse::to_cache_json() const {
 LLMResponse LLMResponse::from_cache_json(const json & d) {
     LLMResponse r;
     r.content = d.value("content", std::string(""));
-    r.model = d.value("model", std::string(""));
-    r.finish_reason = d.value("finish_reason", std::string("stop"));
-    if (d.contains("tool_calls") && d["tool_calls"].is_array()) r.tool_calls = d["tool_calls"];
-    r.prompt_tokens = d.value("prompt_tokens", int64_t(0));
-    r.completion_tokens = d.value("completion_tokens", int64_t(0));
-    r.reasoning_tokens = d.value("reasoning_tokens", int64_t(0));
-    r.cached_tokens = d.value("cached_tokens", int64_t(0));
-    r.billing_source = d.value("billing_source", std::string(""));
-    r.cost = d.value("cost", 0.0);
-    r.allowance_usd = d.value("allowance_usd", 0.0);
-    r.latency_ms = d.value("latency_ms", 0.0);
+    r.model = text_or(field(d, "model"), "");
+    r.finish_reason = text_or(field(d, "finish_reason"), "stop");
+    if (field(d, "tool_calls").is_array()) r.tool_calls = field(d, "tool_calls");
+    r.prompt_tokens = count_or_zero(field(d, "prompt_tokens"));
+    r.completion_tokens = count_or_zero(field(d, "completion_tokens"));
+    r.reasoning_tokens = count_or_zero(field(d, "reasoning_tokens"));
+    r.cached_tokens = count_or_zero(field(d, "cached_tokens"));
+    r.billing_source = text_or(field(d, "billing_source"), "");
+    r.cost = number_or(field(d, "cost"), 0.0);
+    r.allowance_usd = number_or(field(d, "allowance_usd"), 0.0);
+    r.latency_ms = number_or(field(d, "latency_ms"), 0.0);
     r.from_cache = true;
-    if (d.contains("raw_usage") && d["raw_usage"].is_object()) r.raw_usage = d["raw_usage"];
+    if (field(d, "raw_usage").is_object()) r.raw_usage = field(d, "raw_usage");
     return r;
 }
 
@@ -421,30 +785,17 @@ std::optional<json> extract_json_object(const std::string & text) {
 }
 
 GoBillingInfo verify_go_billing(const json & usage) {
-    if (!usage.is_object() || !usage.contains("opencode") || !usage["opencode"].is_object()) {
+    if (!field(usage, "opencode").is_object()) {
         throw BillingViolationError("missing usage.opencode metadata: " + usage.dump());
     }
-    const auto & oc = usage["opencode"];
-    std::string src = oc.value("billing_source", std::string(""));
-    double cost = -1.0;
-    if (oc.contains("cost") && oc["cost"].is_number()) {
-        cost = oc["cost"].get<double>();
-    } else if (usage.contains("cost") && usage["cost"].is_number()) {
-        cost = usage["cost"].get<double>();
-    }
-    double allowance = 0.0;
-    for (const char * k : {"allowance", "allowance_usd", "usage_usd"}) {
-        if (oc.contains(k) && oc[k].is_number()) {
-            allowance = oc[k].get<double>();
-            break;
-        }
-    }
-    if ((src != "go" && src != "go-plus") || cost != 0.0) {
+    const GoBillingInfo info = read_go_billing(usage);
+    if ((info.billing_source != "go" && info.billing_source != "go-plus") || info.cost != 0.0) {
         throw BillingViolationError(
-            "OpenCode Go circuit breaker tripped: billing_source='" + src + "', cost=" + std::to_string(cost)
+            "OpenCode Go circuit breaker tripped: billing_source='" + info.billing_source +
+            "', cost=" + std::to_string(info.cost)
         );
     }
-    return GoBillingInfo{src, cost, allowance};
+    return info;
 }
 
 std::string llm_cache_key(const json & payload) {
@@ -473,24 +824,45 @@ LLMClient::LLMClient(const LLMConfig & cfg, OverrideFn override_fn)
 }
 
 std::string LLMClient::resolve_api_key() const {
-    if (!cfg_.api_key.empty()) return cfg_.api_key;
-    load_dotenv_once();
-    const char * v = std::getenv(cfg_.api_key_env.c_str());
-    if (!v) return "";
-    std::string s(v);
-    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.erase(s.begin());
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
-    return s;
+    const std::string key = trim(cfg_.api_key);
+    if (!key.empty()) return key;
+    if (const char * v = std::getenv(cfg_.api_key_env.c_str())) return trim(v);
+    const auto & keys = dotenv_keys();
+    const auto it = keys.find(cfg_.api_key_env);
+    return it == keys.end() ? "" : it->second;
 }
 
 std::string LLMClient::cache_file_path(const std::string & model, const std::string & key) const {
     if (cfg_.cache_dir.empty()) return "";
     std::string safe_m = model;
     for (char & c : safe_m) if (c == '/' || c == ':') c = '_';
-    return (std::filesystem::path(cfg_.cache_dir) / safe_m / key.substr(0, 2) / (key + ".json")).string();
+    const std::string name = sha256_text(chat_url_ + "\n" + key);  // two servers may answer the same request differently
+    return (std::filesystem::path(cfg_.cache_dir) / safe_m / name.substr(0, 2) / (name + ".json")).string();
 }
 
-json LLMClient::build_payload(const json & messages, const ChatRequestOptions & opts, bool stream) const {
+void LLMClient::write_cache(const std::string & file, const LLMResponse & resp) {
+    namespace fs = std::filesystem;
+    static std::atomic<uint64_t> n_files{std::random_device{}()};  // other threads and processes write here too
+    const fs::path path(file);
+    fs::path tmp = path;
+    tmp += "." + std::to_string(std::random_device{}()) + "-" + std::to_string(n_files.fetch_add(1)) + ".tmp";
+    try {
+        fs::create_directories(path.parent_path());
+        std::ofstream ofs(tmp, std::ios::trunc);
+        ofs << resp.to_cache_json().dump(-1, ' ', false, json::error_handler_t::replace);
+        ofs.close();
+        if (!ofs) throw std::runtime_error("cannot write " + tmp.string());
+        atomic_replace_file(tmp, path);
+    } catch (const std::exception &) {
+        // The reply is paid for and good: a full disk or a read-only folder must not lose it.
+        std::error_code ec;
+        fs::remove(tmp, ec);
+        std::lock_guard<std::mutex> lk(mu_);
+        n_cache_write_errors_ += 1;
+    }
+}
+
+json LLMClient::build_payload(const json & messages, const ChatRequestOptions & opts) const {
     const std::string m = opts.model.empty() ? cfg_.model : opts.model;
     json payload = {
         {"model", m},
@@ -511,376 +883,71 @@ json LLMClient::build_payload(const json & messages, const ChatRequestOptions & 
     if (opts.tool_choice.has_value()) {
         payload["tool_choice"] = *opts.tool_choice;
     }
-    if (stream) {
-        payload["stream"] = true;
-        payload["stream_options"] = json{{"include_usage", true}};
-    }
     return payload;
 }
 
 std::vector<std::string> LLMClient::build_headers(const std::string & session_id) const {
-    std::vector<std::string> hdrs;
-    hdrs.push_back("Content-Type: application/json");
-    hdrs.push_back("User-Agent: " + cfg_.user_agent);
-    std::string key = resolve_api_key();
-    if (!key.empty()) {
-        hdrs.push_back("Authorization: Bearer " + key);
-    }
-    for (const auto & kv : cfg_.extra_headers) {
-        hdrs.push_back(kv.first + ": " + kv.second);
-    }
-    std::string sid = session_id.empty() ? cfg_.default_session_id : session_id;
-    if (!sid.empty() && cfg_.enforce_go_billing) {
-        hdrs.push_back("x-opencode-session: " + sid);
-    }
-    return hdrs;
-}
-
-json LLMClient::http_json(const std::string & url, const json * payload, const std::string & session_id) {
-    const std::string body_str = payload ? payload->dump(-1, ' ', false, json::error_handler_t::replace) : "";
-    const auto hdr_lines = build_headers(session_id);
-    std::mt19937 rng(std::random_device{}());
-    std::string last_err;
-
-#ifdef _WIN32
-    const ParsedWinUrl parsed = parse_winhttp_url(url);
-    const std::wstring ua_w = utf8_to_wide(cfg_.user_agent.empty() ? "memkernel/1.0" : cfg_.user_agent);
-    const std::wstring hdrs_w = build_winhttp_headers(hdr_lines);
-    const int timeout_ms = static_cast<int>(std::max(1000.0, cfg_.timeout_s * 1000.0));
-    const int connect_ms = std::min(15000, timeout_ms);
-#else
-    const auto & curl = CurlApi::get();
-#endif
-
-    for (int attempt = 0; attempt <= cfg_.max_retries; ++attempt) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            const double now_s = monotonic_sec();
-            const double wait_s = cfg_.min_interval_s - (now_s - last_req_monotonic_);
-            if (wait_s > 0.0) {
-                std::this_thread::sleep_for(std::chrono::duration<double>(wait_s));
-            }
-            last_req_monotonic_ = monotonic_sec();
-        }
-
-        std::string resp_body;
-        std::string retry_after;
-        long http_code = 0;
-        bool transport_ok = false;
-
-#ifdef _WIN32
-        WinHttpHandle hSession(WinHttpOpen(
-            ua_w.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0
-        ));
-        if (!hSession) {
-            hSession.h = WinHttpOpen(
-                ua_w.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0
-            );
-        }
-        if (!hSession) {
-            last_err = win32_error_str(GetLastError());
-        } else {
-            WinHttpSetTimeouts(hSession.get(), connect_ms, connect_ms, timeout_ms, timeout_ms);
-            WinHttpHandle hConnect(WinHttpConnect(hSession.get(), parsed.host.c_str(), parsed.port, 0));
-            if (!hConnect) {
-                last_err = win32_error_str(GetLastError());
-            } else {
-                const wchar_t * verb = payload ? L"POST" : L"GET";
-                DWORD req_flags = parsed.is_https ? WINHTTP_FLAG_SECURE : 0;
-                WinHttpHandle hRequest(WinHttpOpenRequest(
-                    hConnect.get(), verb, parsed.path_and_query.c_str(), nullptr,
-                    WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags
-                ));
-                if (!hRequest) {
-                    last_err = win32_error_str(GetLastError());
-                } else {
-                    if (!hdrs_w.empty()) {
-                        WinHttpAddRequestHeaders(
-                            hRequest.get(), hdrs_w.c_str(), static_cast<DWORD>(hdrs_w.size()),
-                            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE
-                        );
-                    }
-                    LPVOID send_ptr = (payload && !body_str.empty())
-                        ? const_cast<char *>(body_str.data())
-                        : WINHTTP_NO_REQUEST_DATA;
-                    DWORD send_len = payload ? static_cast<DWORD>(body_str.size()) : 0;
-                    if (!WinHttpSendRequest(hRequest.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, send_ptr, send_len, send_len, 0) ||
-                        !WinHttpReceiveResponse(hRequest.get(), nullptr)) {
-                        last_err = win32_error_str(GetLastError());
-                    } else {
-                        DWORD status_dw = 0;
-                        DWORD status_sz = sizeof(status_dw);
-                        WinHttpQueryHeaders(
-                            hRequest.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &status_dw, &status_sz, WINHTTP_NO_HEADER_INDEX
-                        );
-                        http_code = static_cast<long>(status_dw);
-
-                        wchar_t ra_buf[64]{};
-                        DWORD ra_sz = sizeof(ra_buf);
-                        if (WinHttpQueryHeaders(
-                                hRequest.get(), WINHTTP_QUERY_RETRY_AFTER, WINHTTP_HEADER_NAME_BY_INDEX,
-                                ra_buf, &ra_sz, WINHTTP_NO_HEADER_INDEX) && ra_sz > 0) {
-                            retry_after = wide_to_utf8(std::wstring(ra_buf, ra_sz / sizeof(wchar_t)));
-                            while (!retry_after.empty() && (retry_after.back() == '\0' || retry_after.back() == ' ' || retry_after.back() == '\r' || retry_after.back() == '\n')) {
-                                retry_after.pop_back();
-                            }
-                        }
-
-                        transport_ok = true;
-                        char chunk[8192];
-                        DWORD n_read = 0;
-                        while (true) {
-                            if (!WinHttpReadData(hRequest.get(), chunk, sizeof(chunk), &n_read)) {
-                                transport_ok = false;
-                                last_err = win32_error_str(GetLastError());
-                                break;
-                            }
-                            if (n_read == 0) break;
-                            resp_body.append(chunk, static_cast<size_t>(n_read));
-                        }
-                    }
-                }
-            }
-        }
-#else
-        CURL * easy = curl.easy_init();
-        if (!easy) throw LLMRequestError("curl_easy_init failed");
-
-        curl_slist * slist = nullptr;
-        for (const auto & h : hdr_lines) slist = curl.slist_append(slist, h.c_str());
-
-        HeaderCapture hcap;
-        const long timeout_ms = static_cast<long>(std::max(1000.0, cfg_.timeout_s * 1000.0));
-
-        curl.easy_setopt(easy, kCurloptUrl, url.c_str());
-        curl.easy_setopt(easy, kCurloptHttpHeader, slist);
-        curl.easy_setopt(easy, kCurloptUserAgent, cfg_.user_agent.c_str());
-        curl.easy_setopt(easy, kCurloptWriteFunction, curl_write_string_cb);
-        curl.easy_setopt(easy, kCurloptWriteData, &resp_body);
-        curl.easy_setopt(easy, kCurloptHeaderFunction, curl_header_cb);
-        curl.easy_setopt(easy, kCurloptHeaderData, &hcap);
-        curl.easy_setopt(easy, kCurloptTimeoutMs, timeout_ms);
-        curl.easy_setopt(easy, kCurloptConnectTimeoutMs, std::min<long>(15000, timeout_ms));
-        curl.easy_setopt(easy, kCurloptNoSignal, 1L);
-        if (payload) {
-            curl.easy_setopt(easy, kCurloptPost, 1L);
-            curl.easy_setopt(easy, kCurloptPostFields, body_str.data());
-            curl.easy_setopt(easy, kCurloptPostFieldSize, static_cast<long>(body_str.size()));
-        } else {
-            curl.easy_setopt(easy, kCurloptHttpGet, 1L);
-        }
-
-        int rc = curl.easy_perform(easy);
-        curl.easy_getinfo(easy, kCurlinfoResponseCode, &http_code);
-        curl.slist_free_all(slist);
-        curl.easy_cleanup(easy);
-
-        if (rc == kCurleOk) {
-            transport_ok = true;
-            retry_after = std::move(hcap.retry_after);
-        } else {
-            last_err = curl.easy_strerror(rc);
-        }
-#endif
-
-        if (!transport_ok) {
-            if (attempt < cfg_.max_retries) {
-                std::uniform_real_distribution<double> jitter(0.1, 0.4);
-                double sleep_s = std::min(15.0, std::pow(1.5, attempt) + jitter(rng));
-                std::this_thread::sleep_for(std::chrono::duration<double>(sleep_s));
-                continue;
-            }
-            throw LLMRequestError("request error for " + url + ": " + last_err);
-        }
-
-        if (http_code < 200 || http_code >= 300) {
-            if ((http_code == 429 || http_code == 500 || http_code == 502 || http_code == 503 || http_code == 504) &&
-                attempt < cfg_.max_retries) {
-                double sleep_s = 0.0;
-                bool parsed_ra = false;
-                if (!retry_after.empty() &&
-                    std::all_of(retry_after.begin(), retry_after.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
-                    sleep_s = std::stod(retry_after);
-                    parsed_ra = true;
-                }
-                if (!parsed_ra) {
-                    std::uniform_real_distribution<double> jitter(0.1, 0.5);
-                    sleep_s = std::min(20.0, std::pow(1.5, attempt) + jitter(rng));
-                }
-                std::this_thread::sleep_for(std::chrono::duration<double>(sleep_s));
-                last_err = "HTTP " + std::to_string(http_code);
-                continue;
-            }
-            throw LLMRequestError("HTTP " + std::to_string(http_code) + " from " + url + ": " + resp_body.substr(0, 500));
-        }
-
-        try {
-            return json::parse(resp_body);
-        } catch (const std::exception & e) {
-            last_err = e.what();
-            if (attempt < cfg_.max_retries) {
-                std::uniform_real_distribution<double> jitter(0.1, 0.4);
-                std::this_thread::sleep_for(std::chrono::duration<double>(std::min(15.0, std::pow(1.5, attempt) + jitter(rng))));
-                continue;
-            }
-            throw LLMRequestError("JSON parse error from " + url + ": " + last_err);
-        }
-    }
-    throw LLMRequestError("exhausted retries for " + url + ": " + last_err);
-}
-
-LLMResponse LLMClient::http_stream(
-    const std::string & url,
-    const json & payload,
-    const std::string & session_id,
-    const std::string & req_model,
-    const StreamDeltaFn & on_delta
-) {
-    const std::string body_str = payload.dump(-1, ' ', false, json::error_handler_t::replace);
-    const auto hdr_lines = build_headers(session_id);
-
-    SseStreamState state;
-    state.model = req_model;
-    state.on_delta = on_delta;
-
-    long http_code = 0;
-    const double t0 = monotonic_sec();
-
-#ifdef _WIN32
-    const ParsedWinUrl parsed = parse_winhttp_url(url);
-    const std::wstring ua_w = utf8_to_wide(cfg_.user_agent.empty() ? "memkernel/1.0" : cfg_.user_agent);
-    const std::wstring hdrs_w = build_winhttp_headers(hdr_lines);
-    const int timeout_ms = static_cast<int>(std::max(1000.0, cfg_.timeout_s * 1000.0));
-    const int connect_ms = std::min(15000, timeout_ms);
-
-    WinHttpHandle hSession(WinHttpOpen(
-        ua_w.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0
-    ));
-    if (!hSession) {
-        hSession.h = WinHttpOpen(
-            ua_w.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0
-        );
-    }
-    if (!hSession) throw LLMRequestError("stream request error: " + win32_error_str(GetLastError()));
-    WinHttpSetTimeouts(hSession.get(), connect_ms, connect_ms, timeout_ms, timeout_ms);
-
-    WinHttpHandle hConnect(WinHttpConnect(hSession.get(), parsed.host.c_str(), parsed.port, 0));
-    if (!hConnect) throw LLMRequestError("stream request error: " + win32_error_str(GetLastError()));
-
-    DWORD req_flags = parsed.is_https ? WINHTTP_FLAG_SECURE : 0;
-    WinHttpHandle hRequest(WinHttpOpenRequest(
-        hConnect.get(), L"POST", parsed.path_and_query.c_str(), nullptr,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags
-    ));
-    if (!hRequest) throw LLMRequestError("stream request error: " + win32_error_str(GetLastError()));
-
-    if (!hdrs_w.empty()) {
-        WinHttpAddRequestHeaders(
-            hRequest.get(), hdrs_w.c_str(), static_cast<DWORD>(hdrs_w.size()),
-            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE
-        );
-    }
-    LPVOID send_ptr = !body_str.empty() ? const_cast<char *>(body_str.data()) : WINHTTP_NO_REQUEST_DATA;
-    DWORD send_len = static_cast<DWORD>(body_str.size());
-    if (!WinHttpSendRequest(hRequest.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, send_ptr, send_len, send_len, 0) ||
-        !WinHttpReceiveResponse(hRequest.get(), nullptr)) {
-        throw LLMRequestError("stream request error: " + win32_error_str(GetLastError()));
-    }
-
-    DWORD status_dw = 0;
-    DWORD status_sz = sizeof(status_dw);
-    WinHttpQueryHeaders(
-        hRequest.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_HEADER_NAME_BY_INDEX, &status_dw, &status_sz, WINHTTP_NO_HEADER_INDEX
-    );
-    http_code = static_cast<long>(status_dw);
-
-    char chunk[4096];
-    DWORD n_read = 0;
-    while (true) {
-        if (!WinHttpReadData(hRequest.get(), chunk, sizeof(chunk), &n_read)) {
-            throw LLMRequestError("stream request error: " + win32_error_str(GetLastError()));
-        }
-        if (n_read == 0) break;
-        feed_sse_chunk(state, chunk, static_cast<size_t>(n_read));
-    }
-    const double lat_ms = (monotonic_sec() - t0) * 1000.0;
-#else
-    const auto & curl = CurlApi::get();
-    auto sse_write_cb = [](char * ptr, size_t size, size_t nmemb, void * ud) -> size_t {
-        const size_t total = size * nmemb;
-        feed_sse_chunk(*static_cast<SseStreamState *>(ud), ptr, total);
-        return total;
+    std::vector<std::string> lines;
+    // Names the header in the error, never its value, which may be a key.
+    const auto add = [&lines](const std::string & name, const std::string & value) {
+        const auto is_safe = [](const std::string & s) { return s.find_first_of(std::string("\r\n\0", 3)) == std::string::npos; };
+        if (!is_safe(name)) throw std::invalid_argument("the name of an LLM request header contains a line break or NUL");
+        if (!is_safe(value)) throw std::invalid_argument("LLM request header " + name + " contains a line break or NUL");
+        lines.push_back(name + ": " + value);
     };
+    add("Content-Type", "application/json");
+    add("User-Agent", cfg_.user_agent);
+    const std::string key = resolve_api_key();
+    if (!key.empty()) add("Authorization", "Bearer " + key);
+    for (const auto & kv : cfg_.extra_headers) add(kv.first, kv.second);
+    const std::string sid = session_id.empty() ? cfg_.default_session_id : session_id;
+    if (!sid.empty() && cfg_.enforce_go_billing) add("x-opencode-session", sid);
+    return lines;
+}
 
-    CURL * easy = curl.easy_init();
-    if (!easy) throw LLMRequestError("curl_easy_init failed");
-    curl_slist * slist = nullptr;
-    for (const auto & h : hdr_lines) slist = curl.slist_append(slist, h.c_str());
+double LLMClient::reserve_slot() {
+    std::lock_guard<std::mutex> lk(mu_);
+    const double now_s = monotonic_sec();
+    const double start = std::max(now_s, next_slot_s_);
+    next_slot_s_ = start + std::max(0.0, cfg_.min_interval_s);
+    return start - now_s;
+}
 
-    const long timeout_ms = static_cast<long>(std::max(1000.0, cfg_.timeout_s * 1000.0));
-    curl.easy_setopt(easy, kCurloptUrl, url.c_str());
-    curl.easy_setopt(easy, kCurloptHttpHeader, slist);
-    curl.easy_setopt(easy, kCurloptUserAgent, cfg_.user_agent.c_str());
-    curl.easy_setopt(easy, kCurloptWriteFunction, static_cast<size_t(*)(char*, size_t, size_t, void*)>(sse_write_cb));
-    curl.easy_setopt(easy, kCurloptWriteData, &state);
-    curl.easy_setopt(easy, kCurloptTimeoutMs, timeout_ms);
-    curl.easy_setopt(easy, kCurloptConnectTimeoutMs, std::min<long>(15000, timeout_ms));
-    curl.easy_setopt(easy, kCurloptNoSignal, 1L);
-    curl.easy_setopt(easy, kCurloptPost, 1L);
-    curl.easy_setopt(easy, kCurloptPostFields, body_str.data());
-    curl.easy_setopt(easy, kCurloptPostFieldSize, static_cast<long>(body_str.size()));
+void LLMClient::request(
+    const std::string & url, const json * payload, const std::string & session_id, ReplyReader & reader
+) {
+    const std::string body = payload ? payload->dump(-1, ' ', false, json::error_handler_t::replace) : "";
+    const HttpRequest req{url, payload ? &body : nullptr, build_headers(session_id), cfg_.user_agent, cfg_.timeout_s};
+    CancelToken never;
+    CancelToken & token = t_cancel ? *t_cancel : never;
+    const auto stop = [&url]() { return RequestCancelledError("request to " + url + " was cancelled"); };
 
-    int rc = curl.easy_perform(easy);
-    const double lat_ms = (monotonic_sec() - t0) * 1000.0;
-    curl.easy_getinfo(easy, kCurlinfoResponseCode, &http_code);
-    curl.slist_free_all(slist);
-    curl.easy_cleanup(easy);
+    for (int32_t attempt = 0;; ++attempt) {
+        if (!token.wait_for(reserve_slot())) throw stop();
+        reader.reset();
+        const HttpResult res = http_send(req, token, reader);
+        if (reader.failure) std::rethrow_exception(reader.failure);
 
-    if (rc != kCurleOk) {
-        throw LLMRequestError(std::string("stream request error: ") + curl.easy_strerror(rc));
-    }
-#endif
-    if (http_code < 200 || http_code >= 300) {
-        throw LLMRequestError("HTTP " + std::to_string(http_code) + " from " + url + ": " + state.raw_err.substr(0, 500));
-    }
-
-    LLMResponse resp;
-    resp.content = std::move(state.full_content);
-    resp.model = state.model.empty() ? req_model : state.model;
-    resp.finish_reason = state.finish_reason;
-    resp.latency_ms = lat_ms;
-    resp.from_cache = false;
-    resp.raw_usage = state.usage;
-
-    if (cfg_.enforce_go_billing && !state.usage.empty()) {
-        auto bi = verify_go_billing(state.usage);
-        resp.billing_source = bi.billing_source;
-        resp.cost = bi.cost;
-        resp.allowance_usd = bi.allowance_usd;
-    } else if (cfg_.enforce_go_billing) {
-        throw BillingViolationError("missing usage metadata in streamed OpenCode Go response");
-    } else {
-        resp.billing_source = "standard";
-        resp.cost = state.usage.value("cost", 0.0);
-    }
-
-    if (state.usage.is_object()) {
-        resp.prompt_tokens = state.usage.value("prompt_tokens", int64_t(0));
-        resp.completion_tokens = state.usage.value("completion_tokens", int64_t(0));
-        if (state.usage.contains("completion_tokens_details") && state.usage["completion_tokens_details"].is_object()) {
-            resp.reasoning_tokens = state.usage["completion_tokens_details"].value("reasoning_tokens", int64_t(0));
+        std::string error;
+        bool can_retry = true;
+        if (!reader.error.empty()) {
+            error = "bad reply from " + url + ": " + excerpt(reader.error, 500);
+        } else if (!res.error.empty() && !reader.done) {
+            error = "request error for " + url + ": " + res.error;
+        } else if (res.status < 200 || res.status >= 300) {
+            error = "HTTP " + std::to_string(res.status) + " from " + url + ": " + excerpt(reader.body, 500);
+            can_retry = is_transient(res.status);
+        } else {
+            const std::string flaw = reader.finish();
+            if (reader.failure) std::rethrow_exception(reader.failure);
+            if (flaw.empty()) return;
+            error = "bad reply from " + url + ": " + excerpt(flaw, 500);
         }
-        if (state.usage.contains("prompt_tokens_details") && state.usage["prompt_tokens_details"].is_object()) {
-            resp.cached_tokens = state.usage["prompt_tokens_details"].value("cached_tokens", int64_t(0));
-        }
+        if (token.cancelled()) throw stop();
+        // Text that the caller has already seen cannot be taken back, so such a stream is not tried again.
+        if (!can_retry || !reader.content.empty() || attempt >= cfg_.max_retries) throw LLMRequestError(error);
+        if (!token.wait_for(retry_delay_s(attempt, res.retry_after, cfg_.timeout_s))) throw stop();
     }
-    return resp;
 }
 
 void LLMClient::record_audit(const LLMResponse & resp, const std::string & session_id, const std::string & tag) const {
@@ -910,121 +977,107 @@ void LLMClient::record_audit(const LLMResponse & resp, const std::string & sessi
     } catch (...) {}
 }
 
-void LLMClient::record_live_stats(const LLMResponse & resp) {
-    std::lock_guard<std::mutex> lk(mu_);
-    n_live_calls_ += 1;
-    total_prompt_tokens_ += resp.prompt_tokens;
-    total_completion_tokens_ += resp.completion_tokens;
-    total_reasoning_tokens_ += resp.reasoning_tokens;
-    total_cached_tokens_ += resp.cached_tokens;
-    total_allowance_usd_ += resp.allowance_usd;
-    total_cost_usd_ += resp.cost;
-    live_latencies_ms_.push_back(resp.latency_ms);
+void LLMClient::record(const LLMResponse & resp, const std::string & session_id, const std::string & tag) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (resp.from_cache) {
+            n_cache_hits_ += 1;
+        } else {
+            n_live_calls_ += 1;
+            total_prompt_tokens_ += resp.prompt_tokens;
+            total_completion_tokens_ += resp.completion_tokens;
+            total_reasoning_tokens_ += resp.reasoning_tokens;
+            total_cached_tokens_ += resp.cached_tokens;
+            total_allowance_usd_ += resp.allowance_usd;
+            total_cost_usd_ += resp.cost;
+            live_latencies_ms_.push_back(resp.latency_ms);
+        }
+    }
+    record_audit(resp, session_id, tag);
 }
 
-LLMResponse LLMClient::chat(const json & messages, const ChatRequestOptions & opts) {
-    const std::string m = opts.model.empty() ? cfg_.model : opts.model;
+void LLMClient::check_billing(const json & usage) {
+    if (!cfg_.enforce_go_billing) return;
+    try {
+        verify_go_billing(usage);
+    } catch (const BillingViolationError & e) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (billing_violation_.empty()) billing_violation_ = e.what();
+        throw;
+    }
+}
+
+LLMResponse LLMClient::run(const json & messages, const ChatRequestOptions & opts, const CallMode & mode) {
+    const std::string model = opts.model.empty() ? cfg_.model : opts.model;
     const std::string sid = opts.session_id.empty() ? cfg_.default_session_id : opts.session_id;
-    const json payload = build_payload(messages, opts, false);
+    json payload = build_payload(messages, opts);
     const std::string key = llm_cache_key(payload);
 
-    // Optional intercept callback (mock / host LLM / deterministic stub)
+    // A reply that is there at once reaches a stream's callback as one piece.
+    const auto deliver = [&](LLMResponse resp) {
+        record(resp, sid, opts.tag);
+        if (mode.on_delta && *mode.on_delta && !resp.content.empty()) (*mode.on_delta)(resp.content);
+        return resp;
+    };
     OverrideFn ov;
     {
         std::lock_guard<std::mutex> lk(mu_);
         ov = override_fn_;
     }
     if (ov) {
-        if (auto got = ov(payload, key, opts.tag)) {
-            if (got->from_cache) {
-                std::lock_guard<std::mutex> lk(mu_);
-                n_cache_hits_ += 1;
-            } else {
-                record_live_stats(*got);
-            }
-            record_audit(*got, sid, opts.tag);
-            return *got;
+        if (auto got = ov(payload, key, opts.tag)) return deliver(std::move(*got));
+    }
+    const std::string cfile = opts.use_cache.value_or(cfg_.use_cache) ? cache_file_path(model, key) : "";
+    if (!cfile.empty()) {
+        if (auto hit = read_cache(cfile); hit && is_cacheable(*hit, mode.want_object)) return deliver(std::move(*hit));
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!billing_violation_.empty()) {
+            throw BillingViolationError(
+                "no request was sent, because an earlier reply broke the billing rule (" + billing_violation_ +
+                "); check the plan, then create a new client");
         }
     }
 
-    const bool cache_on = opts.use_cache.value_or(cfg_.use_cache);
-    const std::string cfile = cache_on ? cache_file_path(m, key) : "";
-    if (!cfile.empty() && std::filesystem::exists(cfile)) {
-        std::ifstream ifs(cfile);
-        json cached = json::parse(ifs);
-        LLMResponse resp = LLMResponse::from_cache_json(cached);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            n_cache_hits_ += 1;
-        }
-        record_audit(resp, sid, opts.tag);
-        return resp;
+    if (mode.stream) {
+        payload["stream"] = true;
+        payload["stream_options"] = json{{"include_usage", true}};
     }
-
+    ReplyReader reader(mode.stream, mode.on_delta, cfg_.enforce_go_billing);
     const double t0 = monotonic_sec();
-    json raw = http_json(chat_url_, &payload, sid);
-    const double lat_ms = (monotonic_sec() - t0) * 1000.0;
-
-    json usage = (raw.contains("usage") && raw["usage"].is_object()) ? raw["usage"] : json::object();
-    std::string billing_src;
-    double cost = 0.0;
-    double allowance = 0.0;
-    if (cfg_.enforce_go_billing) {
-        auto bi = verify_go_billing(usage);
-        billing_src = bi.billing_source;
-        cost = bi.cost;
-        allowance = bi.allowance_usd;
-    } else {
-        if (usage.contains("opencode") && usage["opencode"].is_object()) {
-            billing_src = usage["opencode"].value("billing_source", std::string("standard"));
-        } else {
-            billing_src = "standard";
-        }
-        cost = (usage.contains("cost") && usage["cost"].is_number()) ? usage["cost"].get<double>() : 0.0;
+    // Counts the call before anything can reject the reply: it is paid for either way.
+    const auto received = [&]() {
+        LLMResponse resp = reader.response(model, cfg_.enforce_go_billing);
+        resp.latency_ms = (monotonic_sec() - t0) * 1000.0;
+        record(resp, sid, opts.tag);
+        return resp;
+    };
+    try {
+        request(chat_url_, &payload, sid, reader);
+    } catch (...) {
+        if (!reader.content.empty()) received();
+        throw;
     }
-
-    if (!raw.contains("choices") || !raw["choices"].is_array() || raw["choices"].empty()) {
-        throw LLMRequestError("empty choices in LLM response: " + raw.dump().substr(0, 400));
+    LLMResponse resp = received();
+    check_billing(resp.raw_usage);
+    if (!mode.stream && !first_choice(reader.reply).is_object()) {
+        const std::string raw = reader.reply.dump(-1, ' ', false, json::error_handler_t::replace);
+        throw LLMRequestError("empty choices in LLM response: " + excerpt(raw, 400));
     }
-    const auto & ch0 = raw["choices"][0];
-    const auto & msg = (ch0.contains("message") && ch0["message"].is_object()) ? ch0["message"] : json::object();
-
-    LLMResponse resp;
-    resp.content = (msg.contains("content") && msg["content"].is_string()) ? msg["content"].get<std::string>() : "";
-    resp.model = (raw.contains("model") && raw["model"].is_string()) ? raw["model"].get<std::string>() : m;
-    resp.finish_reason = (ch0.contains("finish_reason") && ch0["finish_reason"].is_string()) ? ch0["finish_reason"].get<std::string>() : "stop";
-    if (msg.contains("tool_calls") && msg["tool_calls"].is_array()) resp.tool_calls = msg["tool_calls"];
-    resp.prompt_tokens = usage.value("prompt_tokens", int64_t(0));
-    resp.completion_tokens = usage.value("completion_tokens", int64_t(0));
-    if (usage.contains("completion_tokens_details") && usage["completion_tokens_details"].is_object()) {
-        resp.reasoning_tokens = usage["completion_tokens_details"].value("reasoning_tokens", int64_t(0));
-    }
-    if (usage.contains("prompt_tokens_details") && usage["prompt_tokens_details"].is_object()) {
-        resp.cached_tokens = usage["prompt_tokens_details"].value("cached_tokens", int64_t(0));
-    }
-    resp.billing_source = billing_src;
-    resp.cost = cost;
-    resp.allowance_usd = allowance;
-    resp.latency_ms = lat_ms;
-    resp.from_cache = false;
-    resp.raw_usage = usage;
-
-    record_live_stats(resp);
-
-    if (!cfile.empty() && resp.finish_reason != "length") {
-        std::filesystem::path cp(cfile);
-        std::filesystem::create_directories(cp.parent_path());
-        std::filesystem::path tmp = cp;
-        tmp += ".tmp";
-        {
-            std::ofstream ofs(tmp, std::ios::trunc);
-            ofs << resp.to_cache_json().dump(-1, ' ', false, json::error_handler_t::replace);
-        }
-        atomic_replace_file(tmp, cp);
-    }
-
-    record_audit(resp, sid, opts.tag);
+    if (!cfile.empty() && is_cacheable(resp, mode.want_object)) write_cache(cfile, resp);
     return resp;
+}
+
+LLMResponse LLMClient::chat(const json & messages, const ChatRequestOptions & opts) {
+    return run(messages, opts, CallMode{});
+}
+
+LLMResponse LLMClient::chat_stream(const json & messages, const StreamDeltaFn & on_delta, const ChatRequestOptions & opts) {
+    CallMode mode;
+    mode.stream = true;
+    mode.on_delta = &on_delta;
+    return run(messages, opts, mode);
 }
 
 namespace {
@@ -1100,7 +1153,9 @@ std::pair<std::optional<json>, LLMResponse> LLMClient::chat_json(
         }
     }
 
-    LLMResponse resp = chat(req_msgs, req_opts);
+    CallMode call;
+    call.want_object = true;
+    LLMResponse resp = run(req_msgs, req_opts, call);
     std::string trimmed = clean_text(resp.content);
     if (resp.finish_reason == "length" || trimmed.empty()) {
         return {std::nullopt, std::move(resp)};
@@ -1108,69 +1163,13 @@ std::pair<std::optional<json>, LLMResponse> LLMClient::chat_json(
     return {extract_json_object(resp.content), std::move(resp)};
 }
 
-LLMResponse LLMClient::chat_stream(
-    const json & messages,
-    const StreamDeltaFn & on_delta,
-    const ChatRequestOptions & opts
-) {
-    const std::string m = opts.model.empty() ? cfg_.model : opts.model;
-    const std::string sid = opts.session_id.empty() ? cfg_.default_session_id : opts.session_id;
-    const json payload_nc = build_payload(messages, opts, false);
-    const std::string key = llm_cache_key(payload_nc);
-
-    // Check override or cache first (replay cached content via on_delta if hit)
-    OverrideFn ov;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        ov = override_fn_;
-    }
-    if (ov) {
-        if (auto got = ov(payload_nc, key, opts.tag)) {
-            if (on_delta && !got->content.empty()) on_delta(got->content);
-            record_live_stats(*got);
-            record_audit(*got, sid, opts.tag);
-            return *got;
-        }
-    }
-
-    const bool cache_on = opts.use_cache.value_or(cfg_.use_cache);
-    const std::string cfile = cache_on ? cache_file_path(m, key) : "";
-    if (!cfile.empty() && std::filesystem::exists(cfile)) {
-        std::ifstream ifs(cfile);
-        LLMResponse resp = LLMResponse::from_cache_json(json::parse(ifs));
-        if (on_delta && !resp.content.empty()) on_delta(resp.content);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            n_cache_hits_ += 1;
-        }
-        record_audit(resp, sid, opts.tag);
-        return resp;
-    }
-
-    json payload = build_payload(messages, opts, true);
-    LLMResponse resp = http_stream(chat_url_, payload, sid, m, on_delta);
-    record_live_stats(resp);
-
-    if (!cfile.empty() && resp.finish_reason != "length") {
-        std::filesystem::path cp(cfile);
-        std::filesystem::create_directories(cp.parent_path());
-        std::filesystem::path tmp = cp;
-        tmp += ".tmp";
-        {
-            std::ofstream ofs(tmp, std::ios::trunc);
-            ofs << resp.to_cache_json().dump(-1, ' ', false, json::error_handler_t::replace);
-        }
-        atomic_replace_file(tmp, cp);
-    }
-    record_audit(resp, sid, opts.tag);
-    return resp;
-}
-
 json LLMClient::get_usage() {
     if (cfg_.usage_url.empty()) {
         return json{{"stats", stats_json()}};
     }
-    return http_json(cfg_.usage_url, nullptr, "");
+    ReplyReader reader;
+    request(cfg_.usage_url, nullptr, "", reader);
+    return reader.reply;
 }
 
 json LLMClient::stats_json() const {
@@ -1201,6 +1200,7 @@ json LLMClient::stats_json() const {
         {"model", cfg_.model},
         {"n_live_calls", n_live_calls_},
         {"n_cache_hits", n_cache_hits_},
+        {"n_cache_write_errors", n_cache_write_errors_},
         {"total_prompt_tokens", total_prompt_tokens_},
         {"total_completion_tokens", total_completion_tokens_},
         {"total_reasoning_tokens", total_reasoning_tokens_},
