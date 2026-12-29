@@ -167,6 +167,7 @@ def build_wheel(args) -> Path:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         export_head(tmp / "src")
+        shutil.copy2(native, tmp / "src" / "memkernel" / native.name)
         run(sys.executable, "-m", "pip", "wheel", "--quiet", "--no-deps", "-w", tmp, tmp / "src")
         tree = tmp / "tree"
         with zipfile.ZipFile(next(tmp.glob("*.whl"))) as zf:

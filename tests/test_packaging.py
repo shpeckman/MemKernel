@@ -1,0 +1,77 @@
+"""What pip builds from the source tree."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import sysconfig
+import tarfile
+import zipfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+NATIVE = f"_native{sysconfig.get_config_var('EXT_SUFFIX')}"
+
+
+# ================================================================== pip and setup.py
+@pytest.fixture
+def source(tmp_path):
+    """A copy of the source tree without any compiled file."""
+    pytest.importorskip("setuptools", minversion="77.0")
+    names = ["benchmarks", "configs", "cpp", "docs", "examples", "include", "memkernel", "scripts", "tests",
+             "pyproject.toml", "setup.py", "MANIFEST.in", "README.md", "README.zh-CN.md", "CHANGELOG.md", "LICENSE"]
+    skip = shutil.ignore_patterns("__pycache__", "*.so", "*.pyd", "*.dll", "*.dylib", "build", "*.egg-info")
+    for name in filter(lambda n: (ROOT / n).exists(), names):
+        if (ROOT / name).is_dir():
+            shutil.copytree(ROOT / name, tmp_path / "src" / name, ignore=skip)
+        else:
+            shutil.copy2(ROOT / name, tmp_path / "src" / name)
+    return tmp_path / "src"
+
+
+def build(source: Path, kind: str) -> subprocess.CompletedProcess:
+    """Runs one hook of the build backend, as pip does. The file name is the last line of the output."""
+    code = f"import sys; from setuptools import build_meta as b; print(b.build_{kind}(sys.argv[1]))"
+    env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
+    return subprocess.run([sys.executable, "-c", code, source.parent], cwd=source, env=env, capture_output=True, text=True)
+
+
+def test_wheel_holds_the_compiled_module(source):
+    (source / "memkernel" / NATIVE).write_bytes(b"compiled for this Python")
+    done = build(source, "wheel")
+    assert done.returncode == 0, done.stderr
+    wheel = source.parent / done.stdout.splitlines()[-1]
+    assert not wheel.name.endswith("-none-any.whl")
+    with zipfile.ZipFile(wheel) as zf:
+        assert zf.read(f"memkernel/{NATIVE}") == b"compiled for this Python"
+        assert "memkernel/store.py" in zf.namelist()
+
+
+def test_wheel_without_the_compiled_module_is_refused(source):
+    done = build(source, "wheel")
+    assert done.returncode != 0
+    assert "pip does not compile the C++ part" in done.stderr
+    assert list(source.parent.glob("*.whl")) == []
+
+
+def test_sdist_can_be_built_and_tested(source):
+    (source / "memkernel" / NATIVE).write_bytes(b"compiled for this Python")
+    done = build(source, "sdist")
+    assert done.returncode == 0, done.stderr
+    with tarfile.open(source.parent / done.stdout.splitlines()[-1]) as tar:
+        names = {n.split("/", 1)[1] for n in tar.getnames() if "/" in n}
+    for path in ("cpp/CMakeLists.txt", "cpp/src/mk_store.cpp", "cpp/third_party/miniz/miniz.c", "cpp/tests/test_capi.c",
+                 "include/memkernel.h", "setup.py", "tests/test_store.py", "benchmarks", "configs", "examples"):
+        assert path in names, path
+    assert not [n for n in names if n.endswith((".so", ".pyd", ".dll", ".pyc"))]
+
+
+def test_import_without_the_compiled_module_says_what_is_missing(source):
+    env = {**{k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}, "PYTHONPATH": str(source)}
+    done = subprocess.run([sys.executable, "-c", "import memkernel"], cwd=source.parent, env=env, capture_output=True, text=True)
+    assert done.returncode != 0
+    assert "memkernel._native is missing" in done.stderr and "build cpp/" in done.stderr
+    assert "circular import" not in done.stderr
