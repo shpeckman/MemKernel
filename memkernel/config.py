@@ -493,7 +493,8 @@ class MemKernelConfig:
         """Apply the MEMKERNEL_* settings of the environment, and those of a .env file in the current folder.
 
         The environment wins over the file. An address that only the file sets is refused unless the API key sent to
-        it is the file's own, so that a downloaded folder cannot redirect your key or your conversation.
+        it is the file's own, so that a downloaded folder cannot get your key. With a key of its own such a file can
+        still choose where your conversation goes.
         """
         dotenv = C.load_dotenv()
 
