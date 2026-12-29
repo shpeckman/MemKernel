@@ -138,6 +138,10 @@ public:
 
     // Snapshot of live recent turns (sliding window + any evicted turns not yet committed to Store).
     std::vector<Turn> recent_turns() const;
+    // The newest of recent_turns(), as many as a prompt may hold when a write backlog keeps many of them live.
+    std::vector<Turn> prompt_turns() const;
+    // Takes effect with the next turn.
+    void set_window_k(int32_t window_k);
 
     // Wait until all queued background writes & sleeps have finished (throws last worker error if any).
     void drain();
@@ -161,6 +165,8 @@ public:
     std::optional<SleepResult> advance_day(std::optional<int32_t> next_day = std::nullopt, bool consolidate = false);
     SleepResult sleep_now(bool advance_day_after = true, bool flush_window = false);
     SleepResult end_day(std::optional<int32_t> next_day = std::nullopt);
+    // Ends the current day like end_day(day), unless `day` has begun by the time the queued writes are done.
+    std::optional<SleepResult> start_day(int32_t day);
     SleepResult end_session();
     ToolIngestResult ingest_subagent_report(const std::string & task, const std::string & report, std::optional<int32_t> day = std::nullopt);
 
@@ -188,6 +194,10 @@ public:
     // the next commit, and the commit error is rethrown afterwards.
     void save(const std::string & npz_path);
     void load(const std::string & npz_path);
+
+    // Ends running LLM requests, paused GPU work and queued writes with an error, so that calls on other threads return
+    // soon. Only destruction may follow.
+    void shutdown();
 
 private:
     enum class JobKind {
@@ -253,12 +263,20 @@ private:
     void push_turn_worker(const Turn & t, uint64_t live_seq);
     size_t live_turns_soft_cap() const;
     void trim_live_turns_locked();
+    nlohmann::json compose_messages(
+        const std::string & user,
+        const std::string & tool,
+        const std::vector<ReadHit> & recalled_hits,
+        const std::vector<Turn> & history
+    ) const;
     void mark_flushed_through(uint64_t max_seq, bool clear_window);
 
     std::shared_ptr<Store> store_;
     std::shared_ptr<LLMClient> llm_;
     SessionConfig cfg_;
+    std::atomic<int32_t> window_k_;  // starts as cfg_.window_k
     OpsConfig ops_cfg_;
+    CancelToken closing_;
     MicroBatchUpdater updater_;
     NightlyConsolidator sleeper_;
 

@@ -43,6 +43,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def do_GET(self):
+        self.server.requests.append({"path": self.path, "headers": self.headers.items(), "body": None})
+        self.server.answer(self, len(self.server.requests))
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
         self.server.requests.append({"path": self.path, "headers": self.headers.items(), "body": body})
@@ -692,6 +696,32 @@ def silent(h: Handler, n: int):
 
 def busy(h: Handler, n: int):
     h.send({}, 429, Retry_After="20")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="sends itself a POSIX signal")
+@pytest.mark.parametrize("method", ["chat", "chat_stream", "chat_json", "get_usage"])
+@pytest.mark.parametrize("retry_after", [None, "20"])
+def test_ctrl_c_ends_a_request(serve, method: str, retry_after: str | None):
+    srv = serve(lambda h, n: h.send({}, 429, Retry_After=retry_after) if retry_after else time.sleep(8.0))
+    code = """if True:
+        import os, signal, sys, threading, time
+        from memkernel.llm import OpenAICompatibleClient
+        signal.signal(signal.SIGINT, signal.default_int_handler)  # a background job starts with Ctrl+C ignored
+        url, method = sys.argv[1:]
+        client = OpenAICompatibleClient(base_url=url, usage_url=url + "/usage", model="m", api_key="DUMMY", audit_path=None, timeout_s=6)
+        messages = [{"role": "user", "content": "hello"}]
+        args = {"chat_json": (messages, "s", {}), "get_usage": ()}.get(method, (messages,))
+        threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT)).start()
+        t0 = time.monotonic()
+        try:
+            getattr(client, method)(*args)
+        except KeyboardInterrupt:
+            print("interrupted", time.monotonic() - t0)
+    """
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
+    run = subprocess.run([sys.executable, "-c", code, srv.url, method], env=env, capture_output=True, text=True, timeout=60)
+    outcome, seconds = (run.stdout.split() + ["", "inf"])[:2]
+    assert outcome == "interrupted" and float(seconds) < 3.5, run.stderr[-500:]
 
 
 @pytest.mark.parametrize("answer", [silent, busy])

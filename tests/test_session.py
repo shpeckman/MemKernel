@@ -59,7 +59,11 @@ def test_prompt_size_knobs_window_k_and_max_recalled():
     sess.chat("second turn")
     res = sess.chat("What are my alpha rules?")
     assert len(res.recalled) <= 2
-    # Only window_k=1 recent turn included in reply messages (system + 1 user/asst pair + latest user = 4 msgs)
+    # system + 2 user/asst pairs + latest user: "first turn" left the window (window_k=1) but is not stored yet (evict_chunk=2)
+    reply_call = [c for c in llm.calls if c.get("tag") == "chat"][-1]
+    assert len(reply_call["messages"]) == 6
+    sess.drain()  # stores both
+    sess.chat("And now?")
     reply_call = [c for c in llm.calls if c.get("tag") == "chat"][-1]
     assert len(reply_call["messages"]) == 4
 
@@ -121,6 +125,16 @@ def test_from_config_factory():
     assert sess.store is not None and sess.store.layout.capacity_bytes == 128 * 1024
     r = sess.chat("Hello MemKernel")
     assert r.reply
+
+
+def test_from_config_leaves_the_config_unchanged():
+    cfg = MemKernelConfig.from_preset(64, provider="mock")
+    MemKernelSession.from_config(cfg).close()
+    assert cfg == MemKernelConfig.from_preset(64, provider="mock")
+    cfg.llm.model = "other"
+    sess = MemKernelSession.from_config(cfg)
+    assert sess.cfg.model == "other" and sess.chat("Hi").model == "other"
+    sess.close()
 
 
 def test_configurable_persona_prompt_and_file(tmp_path):

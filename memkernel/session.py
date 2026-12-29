@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import queue
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Sequence
 
@@ -47,6 +47,8 @@ class ChatTurnResult:
     allowance_usd: float = 0.0
     auto_sleep_report: Optional[dict] = None
     finish_reason: str = "stop"
+    write_error_count: int = 0
+    last_write_error: str = ""
 
 
 @dataclass
@@ -177,7 +179,7 @@ class MemKernelSession:
         if self.cfg.arm not in ARMS:
             raise ValueError(f"unknown arm {self.cfg.arm!r}, expected one of {ARMS}")
         self.session_id = session_id
-        self._cur_day = 1
+        self._cur_day = 1  # the arms without a native session
         self._lock = threading.RLock()
 
         self.store: Optional[S.MemKernelStore] = None
@@ -218,7 +220,7 @@ class MemKernelSession:
             assert sc.capacity_bytes is not None
             self.lru = LRURagStore(tokenizer, embedder, capacity_bytes=sc.capacity_bytes, dim=sc.dim)
 
-        self.recent_turns: list[O.Turn] = []
+        self._window: list[O.Turn] = []  # the arms without a native session
         self.all_turns: list[O.Turn] = []  # Only populated when arm == "full_context"
         self.turn_counter = 0
 
@@ -227,6 +229,14 @@ class MemKernelSession:
         if self._native_sess is not None:
             return int(self._native_sess.cur_day)
         return self._cur_day
+
+    @property
+    def recent_turns(self) -> list[O.Turn]:
+        """Returns the turns a prompt shows: the window and, in the `memkernel` arm, older turns not stored yet."""
+        if self._native_sess is not None:
+            self._native_sess.set_window_k(int(self.cfg.window_k))
+            return [O.Turn(t.day, t.user, t.assistant, t.tool, t.ref) for t in self._native_sess.prompt_turns()]
+        return self._window
 
     @property
     def last_auto_sleep(self) -> Optional[dict[str, Any]]:
@@ -247,12 +257,9 @@ class MemKernelSession:
         """Build a ready-to-use MemKernelSession directly from a MemKernelConfig."""
         llm = build_llm_client(config.llm, mock_handler=mock_handler)
         tok, emb, rr = build_retrieval_stack(config.retrieval, lazy=lazy_retrieval)
-        scfg = config.session
-        if not scfg.model:
-            scfg.model = config.llm.model
         return cls(
             llm, tok, emb, rr,
-            session_cfg=scfg,
+            session_cfg=replace(config.session, model=config.session.model or config.llm.model),
             store_cfg=config.store,
             ops_cfg=config.ops,
             session_id=session_id,
@@ -305,6 +312,16 @@ class MemKernelSession:
             int(self.cfg.full_context_max_tool_chars),
         ))
 
+    def _history(self, include_window: bool = True) -> list[O.Turn]:
+        """Return the earlier turns of a prompt. Take them before a recall, so that a turn stored meanwhile is not missing."""
+        if self.cfg.arm == "full_context":
+            return list(self.all_turns)
+        if not include_window:
+            return []
+        if self._native_sess is not None:
+            return self.recent_turns
+        return self._window[-self.cfg.window_k:] if self.cfg.window_k > 0 else []
+
     def _build_messages(
         self,
         user: str,
@@ -313,14 +330,11 @@ class MemKernelSession:
         recalled_hits: Sequence[dict[str, Any]] = (),
         include_window: bool = True,
         docs_block: str = "",
+        history: Optional[Sequence[O.Turn]] = None,
     ) -> list[dict[str, Any]]:
         msgs: list[dict[str, Any]] = [{"role": "system", "content": self._build_system_prompt()}]
-        if self.cfg.arm == "full_context":
-            history = self.all_turns
-        elif include_window and self.cfg.window_k > 0:
-            history = self.recent_turns[-self.cfg.window_k:]
-        else:
-            history = []
+        if history is None:
+            history = self._history(include_window)
 
         for t in history:
             u_txt = self._format_turn_user_content(t.user, tool=t.tool)
@@ -342,9 +356,6 @@ class MemKernelSession:
     def flush(self, *, include_window: bool = True) -> None:
         """Commit pending turns now, by default including the recent window. Raises if the write fails."""
         if self._native_sess is not None:
-            if include_window:
-                with self._lock:
-                    self.recent_turns.clear()
             self._native_sess.flush(bool(include_window))
 
     @property
@@ -354,6 +365,7 @@ class MemKernelSession:
 
     @property
     def last_write_error(self) -> str:
+        """Message of the newest failed write, or an empty string."""
         return str(self._native_sess.last_write_error) if self._native_sess is not None else ""
 
     @property
@@ -376,13 +388,7 @@ class MemKernelSession:
         if self._native_sess is not None:
             with self._lock:
                 self.turn_counter += 1
-                if day is not None and int(day) > self._cur_day:
-                    self._cur_day = int(day)
-                    self.recent_turns.clear()
-                if self.cfg.window_k > 0:
-                    self.recent_turns.append(O.Turn(day=self._cur_day, user=user or "", assistant=assistant or "", tool=tool or "", ref=self.turn_counter))
-                    if len(self.recent_turns) > self.cfg.window_k:
-                        self.recent_turns.pop(0)
+            self._native_sess.set_window_k(int(self.cfg.window_k))
             self._native_sess.ingest_turn_async(
                 str(user or ""), str(assistant or ""), str(tool or ""),
                 None if day is None else int(day), bool(sleep_on_day_change),
@@ -392,7 +398,7 @@ class MemKernelSession:
         with self._lock:
             if day is not None and int(day) > self._cur_day:
                 self._cur_day = int(day)
-                self.recent_turns.clear()
+                self._window.clear()
             t = O.Turn(day=self._cur_day, user=user or "", assistant=assistant or "", tool=tool or "", ref=self.turn_counter)
             self.turn_counter += 1
             if self.cfg.arm == "full_context":
@@ -401,59 +407,57 @@ class MemKernelSession:
                 txt = t.user + (f"\n[A] {t.assistant}" if t.assistant else "") + (f"\n[T] {t.tool}" if t.tool else "")
                 self.lru.add(txt, day=t.day)
             if self.cfg.window_k > 0:
-                self.recent_turns.append(t)
-                if len(self.recent_turns) > self.cfg.window_k:
-                    self.recent_turns.pop(0)
+                self._window.append(t)
+                if len(self._window) > self.cfg.window_k:
+                    self._window.pop(0)
 
     def advance_day(self, next_day: Optional[int] = None, *, consolidate: bool = False) -> Optional[dict[str, Any]]:
         if self._native_sess is not None:
-            with self._lock:
-                self.recent_turns.clear()
             r = self._native_sess.advance_day(None if next_day is None else int(next_day), bool(consolidate))
-            self._cur_day = int(self._native_sess.cur_day)
             return _sleep_result_to_dict(r) if r is not None else None
         with self._lock:
-            self.recent_turns.clear()
+            self._window.clear()
             self._cur_day = (self._cur_day + 1) if next_day is None else max(self._cur_day + 1, int(next_day))
             return None
 
     def sleep_now(self, *, advance_day: bool = True, flush_window: bool = False) -> dict[str, Any]:
         if self._native_sess is not None:
-            if flush_window:
-                with self._lock:
-                    self.recent_turns.clear()
             r = self._native_sess.sleep_now(bool(advance_day), bool(flush_window))
-            self._cur_day = int(self._native_sess.cur_day)
             return _sleep_result_to_dict(r)
         with self._lock:
             if flush_window:
-                self.recent_turns.clear()
+                self._window.clear()
             if advance_day:
                 self._cur_day += 1
             return {"day": self._cur_day, "arm": self.cfg.arm}
 
     def end_day(self, next_day: Optional[int] = None) -> dict[str, Any]:
         if self._native_sess is not None:
-            with self._lock:
-                self.recent_turns.clear()
             r = self._native_sess.end_day(None if next_day is None else int(next_day))
-            self._cur_day = int(self._native_sess.cur_day)
             return _sleep_result_to_dict(r)
         with self._lock:
-            self.recent_turns.clear()
+            self._window.clear()
             self._cur_day = (self._cur_day + 1) if next_day is None else max(self._cur_day + 1, int(next_day))
             return {"day": self._cur_day, "arm": self.cfg.arm}
 
+    def _start_day(self, day: int) -> None:
+        """End the current day unless `day` has begun once the queued turns are stored."""
+        if self._native_sess is not None:
+            self._native_sess.start_day(day)
+        else:
+            self.end_day(day)
+
     def end_session(self) -> dict[str, Any]:
         if self._native_sess is not None:
-            with self._lock:
-                self.recent_turns.clear()
             r = self._native_sess.end_session()
-            self._cur_day = int(self._native_sess.cur_day)
             return _sleep_result_to_dict(r)
         return self.end_day(next_day=self._cur_day)
 
     def close(self) -> None:
+        """Ends the background work. Every later use of the memory raises RuntimeError.
+
+        Turns that are not stored yet are lost and a running memory write is cancelled: call `save` or `flush` first.
+        """
         if self._native_sess is not None:
             self._native_sess.close()
 
@@ -499,7 +503,6 @@ class MemKernelSession:
     def ingest_subagent_report(self, task: str, report: str, *, day: Optional[int] = None) -> dict[str, Any]:
         if self._native_sess is not None:
             r = self._native_sess.ingest_subagent_report(str(task), str(report), None if day is None else int(day))
-            self._cur_day = int(self._native_sess.cur_day)
             return {
                 "fact_ids": [int(i) for i in r.fact_ids],
                 "chunk_ids": [int(i) for i in r.chunk_ids],
@@ -654,9 +657,10 @@ class MemKernelSession:
     ) -> Iterator[str]:
         """Streaming convenience generator: recall -> yield reply tokens -> non-blocking ingest_turn."""
         if day is not None and int(day) > self.cur_day:
-            self.end_day(int(day))
+            self._start_day(int(day))
+        history = self._history()
         recs, trace = self._retrieve(user, record_hits=record_hits)
-        msgs = self._build_messages(user, tool=tool, recalled_hits=recs, include_window=True,
+        msgs = self._build_messages(user, tool=tool, recalled_hits=recs, history=history,
                                     docs_block=self._read_docs(user, trace))
         eff = reasoning_effort if reasoning_effort is not None else self.cfg.reply_reasoning_effort
         eff_kw: dict[str, Any] = {"reasoning_effort": eff} if eff is not None else {}
@@ -726,10 +730,11 @@ class MemKernelSession:
     ) -> ChatTurnResult:
         """Convenience chat helper: non-blocking recall -> (streaming) LLM reply -> async write enqueue."""
         if day is not None and int(day) > self.cur_day:
-            self.end_day(int(day))
+            self._start_day(int(day))
 
+        history = self._history()
         recs, trace = self._retrieve(user, record_hits=record_hits)
-        msgs = self._build_messages(user, tool=tool, recalled_hits=recs, include_window=True,
+        msgs = self._build_messages(user, tool=tool, recalled_hits=recs, history=history,
                                     docs_block=self._read_docs(user, trace))
         eff = reasoning_effort if reasoning_effort is not None else self.cfg.reply_reasoning_effort
         eff_kw: dict[str, Any] = {"reasoning_effort": eff} if eff is not None else {}
@@ -776,6 +781,8 @@ class MemKernelSession:
             allowance_usd=resp.allowance_usd,
             auto_sleep_report=self.last_auto_sleep,
             finish_reason=getattr(resp, "finish_reason", "stop"),
+            write_error_count=self.write_error_count,
+            last_write_error=self.last_write_error,
         )
 
     def answer_probe(
@@ -836,7 +843,6 @@ class MemKernelSession:
     def load(self, path: Path | str) -> None:
         if self._native_sess is not None:
             self._native_sess.load(str(path))
-            self._cur_day = int(self._native_sess.cur_day)
         elif self.store is not None:
             self.store.load(path)
 
@@ -849,6 +855,8 @@ class MemKernelSession:
             "recent_window": len(self.recent_turns),
             "window_k": self.cfg.window_k,
             "pending_flush": self.pending_queue_size(),
+            "write_error_count": self.write_error_count,
+            "last_write_error": self.last_write_error,
             "auto_sleep": {
                 "enabled": self.cfg.auto_sleep_enabled,
                 "min_turns": self.cfg.auto_sleep_min_turns,

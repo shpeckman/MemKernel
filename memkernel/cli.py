@@ -33,6 +33,26 @@ def _cmd_audit(args) -> int:
     return 0 if rep["ok"] else 1
 
 
+def _warn_failed_writes(sess: MemKernelSession, seen: int) -> int:
+    n = sess.write_error_count
+    if n > seen:
+        print(f"Warning: storing memories failed {n - seen} times: {sess.last_write_error}", file=sys.stderr)
+    return n
+
+
+def _save_snapshot(sess: MemKernelSession, path: str) -> bool:
+    try:
+        sess.save(path)
+    except Exception as e:
+        if str(e) != sess.last_write_error:  # the file itself could not be written
+            print(f"Not saved to {path}: {e}", file=sys.stderr)
+        else:
+            print(f"Saved snapshot to {path}, but without the turns that could not be stored: {e}", file=sys.stderr)
+        return False
+    print(f"Saved snapshot to {path}")
+    return True
+
+
 def _cmd_chat(args) -> int:
     cfg = MemKernelConfig.from_file(args.config) if args.config else MemKernelConfig.from_preset(
         args.capacity_kb, provider=args.provider
@@ -55,8 +75,11 @@ def _cmd_chat(args) -> int:
         f"MemKernel REPL (capacity={cfg.store.capacity_kb} KB, model={cfg.llm.model}, "
         f"window_k={cfg.session.window_k}). Commands: /sleep /state /brief <task> /save <path> /quit"
     )
+    warned = 0
+    saved = True
     try:
         while True:
+            warned = _warn_failed_writes(sess, warned)
             try:
                 line = input("\nYou> ").strip()
             except EOFError:
@@ -65,28 +88,32 @@ def _cmd_chat(args) -> int:
                 continue
             if line in ("/quit", "/exit"):
                 break
-            if line == "/sleep":
-                print(json.dumps(sess.end_day(), ensure_ascii=False, indent=2))
-                continue
-            if line == "/state":
-                st = sess.inspect_state()
-                print(json.dumps({"day": st["day"], "turns": st["turns"], "usage": st.get("usage")}, ensure_ascii=False, indent=2))
-                continue
-            if line.startswith("/brief "):
-                brief = sess.build_subagent_brief(line[7:].strip())
-                print(brief.as_prompt())
-                continue
-            if line.startswith("/save "):
-                p = line[6:].strip()
-                sess.save(p)
-                print(f"Saved snapshot to {p}")
-                continue
-            res = sess.chat(line)
-            print(f"\nAssistant ({res.prompt_tokens} ptok, {res.latency_ms:.0f}ms, recalled={len(res.recalled)})>\n{res.reply}")
+            try:
+                if line == "/sleep":
+                    print(json.dumps(sess.end_day(), ensure_ascii=False, indent=2))
+                elif line == "/state":
+                    st = sess.inspect_state()
+                    keys = ("day", "turns", "write_error_count", "last_write_error", "usage")
+                    print(json.dumps({k: st.get(k) for k in keys}, ensure_ascii=False, indent=2))
+                elif line.startswith("/brief "):
+                    print(sess.build_subagent_brief(line[7:].strip()).as_prompt())
+                elif line.startswith("/save "):
+                    _save_snapshot(sess, line[6:].strip())
+                else:
+                    res = sess.chat(line)
+                    print(f"\nAssistant ({res.prompt_tokens} ptok, {res.latency_ms:.0f}ms, recalled={len(res.recalled)})>\n{res.reply}")
+            except Exception as e:  # keep the conversation when one request fails
+                print(f"Error: {e}", file=sys.stderr)
     finally:
         if args.save:
-            sess.save(args.save)
-    return 0
+            saved = _save_snapshot(sess, args.save)
+        if sess.write_error_count:
+            print(
+                f"{sess.write_error_count} memory writes failed in this session, the last one with: {sess.last_write_error}",
+                file=sys.stderr,
+            )
+        sess.close()
+    return 0 if saved else 1
 
 
 def _cmd_docs(args) -> int:
