@@ -1,0 +1,436 @@
+{
+ "default_128": {
+  "store": {
+   "capacity_kb": 128
+  },
+  "hash": "4093cc3a762e26899c443187db6e912b448a153b2e7d9bc6fcf0646cff38f4fb",
+  "active": [
+   [
+    "Printer 0 moved to room 907 and uses toner TN-2400.",
+    "U"
+   ],
+   [
+    "Printer 0 stands in room 100 and uses toner TN-2400.",
+    "U"
+   ],
+   [
+    "Printer 1 stands in room 101 and uses toner TN-2401.",
+    "T"
+   ],
+   [
+    "Printer 10 stands in room 110 and uses toner TN-2410.",
+    "T"
+   ],
+   [
+    "Printer 11 stands in room 111 and uses toner TN-2411.",
+    "A"
+   ],
+   [
+    "Printer 12 stands in room 112 and uses toner TN-2412.",
+    "U"
+   ],
+   [
+    "Printer 13 stands in room 113 and uses toner TN-2413.",
+    "T"
+   ],
+   [
+    "Printer 14 stands in room 114 and uses toner TN-2414.",
+    "A"
+   ],
+   [
+    "Printer 15 stands in room 115 and uses toner TN-2415.",
+    "U"
+   ],
+   [
+    "Printer 16 stands in room 116 and uses toner TN-2416.",
+    "T"
+   ],
+   [
+    "Printer 17 stands in room 117 and uses toner TN-2417.",
+    "A"
+   ],
+   [
+    "Printer 18 stands in room 118 and uses toner TN-2418.",
+    "U"
+   ],
+   [
+    "Printer 19 stands in room 119 and uses toner TN-2419.",
+    "T"
+   ],
+   [
+    "Printer 2 stands in room 102 and uses toner TN-2402.",
+    "A"
+   ],
+   [
+    "Printer 20 stands in room 120 and uses toner TN-2420.",
+    "A"
+   ],
+   [
+    "Printer 21 stands in room 121 and uses toner TN-2421.",
+    "U"
+   ],
+   [
+    "Printer 22 stands in room 122 and uses toner TN-2422.",
+    "T"
+   ],
+   [
+    "Printer 23 stands in room 123 and uses toner TN-2423.",
+    "A"
+   ],
+   [
+    "Printer 3 stands in room 103 and uses toner TN-2403.",
+    "U"
+   ],
+   [
+    "Printer 4 stands in room 104 and uses toner TN-2404.",
+    "T"
+   ],
+   [
+    "Printer 5 stands in room 105 and uses toner TN-2405.",
+    "A"
+   ],
+   [
+    "Printer 6 stands in room 106 and uses toner TN-2406.",
+    "U"
+   ],
+   [
+    "Printer 7 stands in room 107 and uses toner TN-2407.",
+    "T"
+   ],
+   [
+    "Printer 8 stands in room 108 and uses toner TN-2408.",
+    "A"
+   ],
+   [
+    "Printer 9 stands in room 109 and uses toner TN-2409.",
+    "U"
+   ]
+  ]
+ },
+ "small_32": {
+  "store": {
+   "capacity_kb": 32
+  },
+  "hash": "4314c9b50acd7f235de113661954b916d0697c02ad751c5ce47718170471a83a",
+  "active": [
+   [
+    "Printer 0 moved to room 907 and uses toner TN-2400.",
+    "U"
+   ],
+   [
+    "Printer 0 stands in room 100 and uses toner TN-2400.",
+    "U"
+   ],
+   [
+    "Printer 1 stands in room 101 and uses toner TN-2401.",
+    "T"
+   ],
+   [
+    "Printer 10 stands in room 110 and uses toner TN-2410.",
+    "T"
+   ],
+   [
+    "Printer 11 stands in room 111 and uses toner TN-2411.",
+    "A"
+   ],
+   [
+    "Printer 12 stands in room 112 and uses toner TN-2412.",
+    "U"
+   ],
+   [
+    "Printer 13 stands in room 113 and uses toner TN-2413.",
+    "T"
+   ],
+   [
+    "Printer 14 stands in room 114 and uses toner TN-2414.",
+    "A"
+   ],
+   [
+    "Printer 15 stands in room 115 and uses toner TN-2415.",
+    "U"
+   ],
+   [
+    "Printer 16 stands in room 116 and uses toner TN-2416.",
+    "T"
+   ],
+   [
+    "Printer 17 stands in room 117 and uses toner TN-2417.",
+    "A"
+   ],
+   [
+    "Printer 18 stands in room 118 and uses toner TN-2418.",
+    "U"
+   ],
+   [
+    "Printer 19 stands in room 119 and uses toner TN-2419.",
+    "T"
+   ],
+   [
+    "Printer 2 stands in room 102 and uses toner TN-2402.",
+    "A"
+   ],
+   [
+    "Printer 20 stands in room 120 and uses toner TN-2420.",
+    "A"
+   ],
+   [
+    "Printer 21 stands in room 121 and uses toner TN-2421.",
+    "U"
+   ],
+   [
+    "Printer 22 stands in room 122 and uses toner TN-2422.",
+    "T"
+   ],
+   [
+    "Printer 23 stands in room 123 and uses toner TN-2423.",
+    "A"
+   ],
+   [
+    "Printer 3 stands in room 103 and uses toner TN-2403.",
+    "U"
+   ],
+   [
+    "Printer 4 stands in room 104 and uses toner TN-2404.",
+    "T"
+   ],
+   [
+    "Printer 5 stands in room 105 and uses toner TN-2405.",
+    "A"
+   ],
+   [
+    "Printer 6 stands in room 106 and uses toner TN-2406.",
+    "U"
+   ],
+   [
+    "Printer 7 stands in room 107 and uses toner TN-2407.",
+    "T"
+   ],
+   [
+    "Printer 8 stands in room 108 and uses toner TN-2408.",
+    "A"
+   ],
+   [
+    "Printer 9 stands in room 109 and uses toner TN-2409.",
+    "U"
+   ]
+  ]
+ },
+ "large_1024": {
+  "store": {
+   "capacity_kb": 1024
+  },
+  "hash": "5e75262c3a1e0128781c0bd18b72be49c9d317f2e993b283f6f619eb65e4b120",
+  "active": [
+   [
+    "Printer 0 moved to room 907 and uses toner TN-2400.",
+    "U"
+   ],
+   [
+    "Printer 0 stands in room 100 and uses toner TN-2400.",
+    "U"
+   ],
+   [
+    "Printer 1 stands in room 101 and uses toner TN-2401.",
+    "T"
+   ],
+   [
+    "Printer 10 stands in room 110 and uses toner TN-2410.",
+    "T"
+   ],
+   [
+    "Printer 11 stands in room 111 and uses toner TN-2411.",
+    "A"
+   ],
+   [
+    "Printer 12 stands in room 112 and uses toner TN-2412.",
+    "U"
+   ],
+   [
+    "Printer 13 stands in room 113 and uses toner TN-2413.",
+    "T"
+   ],
+   [
+    "Printer 14 stands in room 114 and uses toner TN-2414.",
+    "A"
+   ],
+   [
+    "Printer 15 stands in room 115 and uses toner TN-2415.",
+    "U"
+   ],
+   [
+    "Printer 16 stands in room 116 and uses toner TN-2416.",
+    "T"
+   ],
+   [
+    "Printer 17 stands in room 117 and uses toner TN-2417.",
+    "A"
+   ],
+   [
+    "Printer 18 stands in room 118 and uses toner TN-2418.",
+    "U"
+   ],
+   [
+    "Printer 19 stands in room 119 and uses toner TN-2419.",
+    "T"
+   ],
+   [
+    "Printer 2 stands in room 102 and uses toner TN-2402.",
+    "A"
+   ],
+   [
+    "Printer 20 stands in room 120 and uses toner TN-2420.",
+    "A"
+   ],
+   [
+    "Printer 21 stands in room 121 and uses toner TN-2421.",
+    "U"
+   ],
+   [
+    "Printer 22 stands in room 122 and uses toner TN-2422.",
+    "T"
+   ],
+   [
+    "Printer 23 stands in room 123 and uses toner TN-2423.",
+    "A"
+   ],
+   [
+    "Printer 3 stands in room 103 and uses toner TN-2403.",
+    "U"
+   ],
+   [
+    "Printer 4 stands in room 104 and uses toner TN-2404.",
+    "T"
+   ],
+   [
+    "Printer 5 stands in room 105 and uses toner TN-2405.",
+    "A"
+   ],
+   [
+    "Printer 6 stands in room 106 and uses toner TN-2406.",
+    "U"
+   ],
+   [
+    "Printer 7 stands in room 107 and uses toner TN-2407.",
+    "T"
+   ],
+   [
+    "Printer 8 stands in room 108 and uses toner TN-2408.",
+    "A"
+   ],
+   [
+    "Printer 9 stands in room 109 and uses toner TN-2409.",
+    "U"
+   ]
+  ]
+ },
+ "dim_page": {
+  "store": {
+   "capacity_kb": 128,
+   "dim": 128,
+   "page_tokens": 32
+  },
+  "hash": "ef062740f07fbae6cd6f67a928aa61d1315ce10f50ec2901aef61b4ec17059b1",
+  "active": [
+   [
+    "Printer 0 moved to room 907 and uses toner TN-2400.",
+    "U"
+   ],
+   [
+    "Printer 0 stands in room 100 and uses toner TN-2400.",
+    "U"
+   ],
+   [
+    "Printer 1 stands in room 101 and uses toner TN-2401.",
+    "T"
+   ],
+   [
+    "Printer 10 stands in room 110 and uses toner TN-2410.",
+    "T"
+   ],
+   [
+    "Printer 11 stands in room 111 and uses toner TN-2411.",
+    "A"
+   ],
+   [
+    "Printer 12 stands in room 112 and uses toner TN-2412.",
+    "U"
+   ],
+   [
+    "Printer 13 stands in room 113 and uses toner TN-2413.",
+    "T"
+   ],
+   [
+    "Printer 14 stands in room 114 and uses toner TN-2414.",
+    "A"
+   ],
+   [
+    "Printer 15 stands in room 115 and uses toner TN-2415.",
+    "U"
+   ],
+   [
+    "Printer 16 stands in room 116 and uses toner TN-2416.",
+    "T"
+   ],
+   [
+    "Printer 17 stands in room 117 and uses toner TN-2417.",
+    "A"
+   ],
+   [
+    "Printer 18 stands in room 118 and uses toner TN-2418.",
+    "U"
+   ],
+   [
+    "Printer 19 stands in room 119 and uses toner TN-2419.",
+    "T"
+   ],
+   [
+    "Printer 2 stands in room 102 and uses toner TN-2402.",
+    "A"
+   ],
+   [
+    "Printer 20 stands in room 120 and uses toner TN-2420.",
+    "A"
+   ],
+   [
+    "Printer 21 stands in room 121 and uses toner TN-2421.",
+    "U"
+   ],
+   [
+    "Printer 22 stands in room 122 and uses toner TN-2422.",
+    "T"
+   ],
+   [
+    "Printer 23 stands in room 123 and uses toner TN-2423.",
+    "A"
+   ],
+   [
+    "Printer 3 stands in room 103 and uses toner TN-2403.",
+    "U"
+   ],
+   [
+    "Printer 4 stands in room 104 and uses toner TN-2404.",
+    "T"
+   ],
+   [
+    "Printer 5 stands in room 105 and uses toner TN-2405.",
+    "A"
+   ],
+   [
+    "Printer 6 stands in room 106 and uses toner TN-2406.",
+    "U"
+   ],
+   [
+    "Printer 7 stands in room 107 and uses toner TN-2407.",
+    "T"
+   ],
+   [
+    "Printer 8 stands in room 108 and uses toner TN-2408.",
+    "A"
+   ],
+   [
+    "Printer 9 stands in room 109 and uses toner TN-2409.",
+    "U"
+   ]
+  ]
+ }
+}
