@@ -624,8 +624,13 @@ class MemKernelStore:
 
     @classmethod
     def from_file(cls, path: Path | str, tokenizer, embedder, reranker=None, **overrides) -> "MemKernelStore":
-        d = np.load(path)
-        meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
+        with np.load(path) as d:
+            meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
+            saved = {"dim": d["idx_vecs"].shape[-1],
+                     "page_tokens": (d["pages"].shape[-1] - PAGE_HEADER_BYTES) // TOKEN_BYTES}
+        for name, value in saved.items():
+            if overrides.setdefault(name, value) != value:
+                raise ValueError(f"{path} was saved with {name}={value}, not {name}={overrides[name]}")
         cfg = StoreConfig(
             capacity_bytes=int(meta["capacity_bytes"]),
             tx_bytes=int(meta["tx_bytes"]),

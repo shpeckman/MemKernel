@@ -1,6 +1,7 @@
 """Store files: old ones load unchanged, damaged or foreign ones are refused with a clear error."""
 from __future__ import annotations
 
+import ctypes
 import json
 import random
 import subprocess
@@ -13,7 +14,7 @@ import pytest
 
 from memkernel.config import StoreConfig
 from memkernel.embed import CharTokenizer, HashEmbedder
-from memkernel.store import NONE16, InvariantError, MemKernelStore
+from memkernel.store import NONE16, InvariantError, MemKernelStore, StoreError
 
 ROOT = Path(__file__).resolve().parent.parent
 GOLDEN = ROOT / "tests" / "golden"  # written by v1.4.0
@@ -32,12 +33,51 @@ def _texts(st: MemKernelStore) -> list[list[str]]:
 @pytest.mark.parametrize("name", EXPECTED)
 def test_a_file_of_v14_loads_unchanged(name: str, tmp_path: Path):
     want = EXPECTED[name]
-    st = _open(GOLDEN / f"{name}.npz", **{k: v for k, v in want["store"].items() if k in ("dim", "page_tokens")})
+    st = _open(GOLDEN / f"{name}.npz")
     st.save(tmp_path / "again.npz")
     again = MemKernelStore(CharTokenizer(), HashEmbedder(), None, config=st.cfg)
     again.load(tmp_path / "again.npz")
     for s in (st, again):
         assert (s.snapshot_hash(), _texts(s)) == (want["hash"], want["active"])
+
+
+# ---------------------------------------------------------------- layout settings
+LAYOUTS = [{"dim": 64}, {"dim": 160}, {"page_tokens": 32}, {"dim": 64, "page_tokens": 8}]
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_file_opens_without_its_settings(layout: dict, tmp_path: Path):
+    st = MemKernelStore(CharTokenizer(), HashEmbedder(), None, config=StoreConfig(capacity_kb=64, **layout))
+    st.write_item("User lives in Bruges.")
+    st.save(tmp_path / "s.npz")
+    for overrides in ({}, layout):
+        assert _open(tmp_path / "s.npz", **overrides).snapshot_hash() == st.snapshot_hash()
+    for name, value in layout.items():
+        with pytest.raises(ValueError, match=f"saved with {name}={value}, not {name}={value * 2}"):
+            _open(tmp_path / "s.npz", **{name: value * 2})
+    other = MemKernelStore(CharTokenizer(), HashEmbedder(), None, config=StoreConfig(capacity_kb=64))
+    with pytest.raises(StoreError, match="another layout .*dim=.* than this store"):
+        other.load(tmp_path / "s.npz")
+
+
+def _library() -> Path:
+    names = [("win", "memkernel.dll"), ("win/Release", "memkernel.dll"), ("macos", "libmemkernel.dylib"), ("linux", "libmemkernel.so")]
+    found = [p for p in (ROOT / "build" / d / n for d, n in names) if p.exists()]
+    if not found:
+        pytest.skip("the C library is not built")
+    return found[0]
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_the_c_library_opens_a_file_without_its_settings(layout: dict, tmp_path: Path):
+    MemKernelStore(CharTokenizer(), HashEmbedder(), None, config=StoreConfig(capacity_kb=64, **layout)).save(tmp_path / "s.npz")
+    lib = ctypes.CDLL(str(_library()))
+    lib.mk_last_error.restype = ctypes.c_char_p
+    lib.mk_store_from_file.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.mk_store_destroy.argtypes = [ctypes.c_void_p]
+    store = ctypes.c_void_p()
+    assert lib.mk_store_from_file(str(tmp_path / "s.npz").encode(), None, None, ctypes.byref(store)) == 0, lib.mk_last_error()
+    lib.mk_store_destroy(store)
 
 
 # ---------------------------------------------------------------- damaged files
@@ -151,7 +191,7 @@ def _lose_page(a, meta):
 DAMAGE = {
     "short array": (lambda a, m: a.update(edges=a["edges"][:-3]), RuntimeError, "size mismatch for edges"),
     "missing array": (lambda a, m: a.pop("idx_vecs"), RuntimeError, "missing required array: idx_vecs"),
-    "missing meta": (lambda a, m: a.pop("meta_json"), RuntimeError, "missing meta_json"),
+    "missing meta": (lambda a, m: a.pop("meta_json"), RuntimeError, "missing required array: meta_json"),
     "token count": (_set("items", "n_tokens", 0, 1), InvariantError, "token count mismatch"),
     "page count": (_set("items", "n_pages", 0, 9), InvariantError, "page/token count mismatch"),
     "shared page": (_share_page, InvariantError, "shared or cyclic"),

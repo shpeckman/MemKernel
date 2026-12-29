@@ -760,28 +760,54 @@ Store::Store(const StoreConfig & cfg, ModelProvider provider)
     check_inv_unlocked();
 }
 
+namespace {
+
+const NpyArray & array_of(const std::map<std::string, NpyArray> & arrays, const std::string & key) {
+    const auto it = arrays.find(key);
+    if (it == arrays.end()) throw std::runtime_error("npz missing required array: " + key);
+    return it->second;
+}
+
+json meta_of(const std::map<std::string, NpyArray> & arrays) {
+    const auto & data = array_of(arrays, "meta_json").data;
+    return json::parse(data.begin(), data.end());
+}
+
+size_t columns_of(const std::map<std::string, NpyArray> & arrays, const std::string & key) {
+    const auto & shape = array_of(arrays, key).shape;
+    if (shape.size() != 2) throw std::runtime_error("npz array " + key + " must have two dimensions");
+    return std::min<size_t>(shape[1], 1u << 20);  // compute_layout() refuses far smaller values
+}
+
+// Returns base with every setting that decides the layout taken from the file.
+StoreConfig with_layout_of(const std::map<std::string, NpyArray> & arrays, StoreConfig base) {
+    const json meta = meta_of(arrays);
+    base.capacity_bytes = meta.at("capacity_bytes").get<uint64_t>();
+    base.tx_bytes = meta.at("tx_bytes").get<uint64_t>();
+    base.index_mult = meta.value("index_mult", 1.42);
+    base.ent_mult = meta.value("ent_mult", 0.95);
+    base.edge_mult = meta.value("edge_mult", 0.48);
+    base.item_mult = meta.value("item_mult", 0.95);
+    base.dim = static_cast<int32_t>(columns_of(arrays, "idx_vecs"));
+    base.page_tokens = (static_cast<int32_t>(columns_of(arrays, "pages")) - static_cast<int32_t>(kPageHeaderBytes)) /
+                       static_cast<int32_t>(kTokenBytes);
+    return base;
+}
+
+std::string describe(const StoreLayout & L) {
+    return "capacity_bytes=" + std::to_string(L.capacity_bytes) + ", dim=" + std::to_string(L.dim) +
+           ", page_tokens=" + std::to_string(L.page_tokens);
+}
+
+}  // namespace
+
 std::unique_ptr<Store> Store::from_file(
     const std::string & npz_path,
     ModelProvider provider,
     std::optional<StoreConfig> overrides
 ) {
-    auto arrays = read_npz(npz_path);
-    auto it = arrays.find("meta_json");
-    if (it == arrays.end()) {
-        throw std::runtime_error("npz missing meta_json: " + npz_path);
-    }
-    std::string meta_str(reinterpret_cast<const char *>(it->second.data.data()), it->second.data.size());
-    json meta = json::parse(meta_str);
-
-    StoreConfig cfg = overrides.value_or(StoreConfig{});
-    cfg.capacity_bytes = meta.at("capacity_bytes").get<uint64_t>();
-    cfg.tx_bytes = meta.at("tx_bytes").get<uint64_t>();
-    cfg.index_mult = meta.value("index_mult", 1.42);
-    cfg.ent_mult = meta.value("ent_mult", 0.95);
-    cfg.edge_mult = meta.value("edge_mult", 0.48);
-    cfg.item_mult = meta.value("item_mult", 0.95);
-
-    auto store = std::make_unique<Store>(cfg, std::move(provider));
+    const auto arrays = read_npz(npz_path);
+    auto store = std::make_unique<Store>(with_layout_of(arrays, overrides.value_or(StoreConfig{})), std::move(provider));
     store->fill_from(arrays);
     return store;
 }
@@ -3235,6 +3261,11 @@ void Store::load(const std::string & npz_path) {
         ReadGuard lk(*this);
         provider = provider_;
     }
+    const StoreLayout theirs = compute_layout(with_layout_of(arrays, cfg_));
+    auto sizes = [](const StoreLayout & L) { return std::make_tuple(L.page_tokens, L.dim, L.P, L.I, L.M, L.E, L.G); };
+    if (sizes(theirs) != sizes(layout_)) {
+        throw StoreError("the file has another layout (" + describe(theirs) + ") than this store (" + describe(layout_) + ")");
+    }
     // A second store takes the file, so a damaged one leaves this store as it is.
     Store loaded(cfg_, std::move(provider));
     loaded.fill_from(arrays);
@@ -3247,19 +3278,16 @@ void Store::load(const std::string & npz_path) {
 
 void Store::fill_from(const std::map<std::string, NpyArray> & arrays) {
     auto copy_exact = [&](const char * key, void * dst, size_t expected_bytes) {
-        auto it = arrays.find(key);
-        if (it == arrays.end()) {
-            throw std::runtime_error(std::string("npz missing required array: ") + key);
-        }
-        if (it->second.data.size() != expected_bytes) {
+        const auto & data = array_of(arrays, key).data;
+        if (data.size() != expected_bytes) {
             throw std::runtime_error(
                 std::string("npz array size mismatch for ") + key +
-                ": got " + std::to_string(it->second.data.size()) +
+                ": got " + std::to_string(data.size()) +
                 ", expected " + std::to_string(expected_bytes)
             );
         }
         if (expected_bytes > 0) {
-            std::memcpy(dst, it->second.data.data(), expected_bytes);
+            std::memcpy(dst, data.data(), expected_bytes);
         }
     };
 
@@ -3271,12 +3299,7 @@ void Store::fill_from(const std::map<std::string, NpyArray> & arrays) {
     copy_exact("name_arena", name_arena_.data(), name_arena_.size());
     copy_exact("edges", edges_.data(), edges_.size() * sizeof(EdgeRec));
 
-    auto mit = arrays.find("meta_json");
-    if (mit == arrays.end()) {
-        throw std::runtime_error("npz missing meta_json");
-    }
-    std::string meta_str(reinterpret_cast<const char *>(mit->second.data.data()), mit->second.data.size());
-    json meta = json::parse(meta_str);
+    const json meta = meta_of(arrays);
     name_used_ = meta.at("name_used").get<uint32_t>();
     cur_day_ = meta.at("cur_day").get<int32_t>();
     first_day_ = meta.value("first_day", 0);  // files from before v1.5 count from day 0
