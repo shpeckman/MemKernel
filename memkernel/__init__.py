@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import sys
+import sysconfig
+from importlib.util import find_spec
 from pathlib import Path
 
 __version__ = "1.4.0"
@@ -55,7 +57,18 @@ def _configure_windows_dll_dirs() -> None:
             continue
 
 
+def _require_native() -> None:
+    """Raises an ImportError with instructions when `memkernel._native` is not there for this Python."""
+    if find_spec("memkernel._native") is None:
+        raise ImportError(
+            f"memkernel._native is missing: no _native{sysconfig.get_config_var('EXT_SUFFIX')} in {Path(__file__).resolve().parent}. "
+            "Install a wheel from the releases page, or build cpp/ with this Python as described in README.md.",
+            name="memkernel._native",
+        )
+
+
 _configure_windows_dll_dirs()
+_require_native()
 
 from .common import audit_elegance
 from .config import (

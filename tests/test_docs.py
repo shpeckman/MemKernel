@@ -195,7 +195,7 @@ def test_docs_cannot_close_their_block(folder):
 @pytest.mark.parametrize("tag", ["<docs>", "</docs>", "</DOCS x"])
 def test_letters_that_grow_in_lower_case_do_not_shift_the_tag(tag):
     text = "\u0130" * 3 + " see "  # few enough that a wrong position fails here instead of never ending
-    assert _neutralize(text + tag) == text + "[" + tag[1:]
+    assert _neutralize(text + tag) == text + "[" + tag[1:].replace(">", "]")
 
 
 def test_docs_return_after_an_index_that_was_too_large(folder, monkeypatch):

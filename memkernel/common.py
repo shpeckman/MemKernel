@@ -32,7 +32,7 @@ RERANK_DEFAULT_INSTRUCTION = "Given a question, retrieve the stored memory notes
 _RE_WS = re.compile(r"\s+")
 _RE_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _RE_XML_TAG = re.compile(
-    r"</?(?:profile|recalled_memory|tool_response|memory|system|user|assistant)\b[^>]*>",
+    r"</?(?:profile|recalled_memory|tool_response|memory|system|docs|user|assistant)\b[^>]*>",
     re.IGNORECASE,
 )
 _RE_DOCS_TAG = re.compile(r"<(?=/?docs)", re.IGNORECASE)

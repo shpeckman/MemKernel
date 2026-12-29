@@ -13,17 +13,21 @@ function canonical(path: string): string {
 
 /**
  * Main checkout of a linked git worktree, so that worktrees share one memory.
- * The link must be confirmed by the main repository. Otherwise a `.git` file in
- * downloaded code could point at another project and read its memory.
+ * The link must be confirmed by the main repository: `root` has to be listed in
+ * its `worktrees` folder. Otherwise downloaded code could point at another
+ * project and read its memory. `root` must be canonical.
  */
 function mainCheckout(root: string): string | undefined {
   try {
     const link = /^gitdir: (.+)$/m.exec(readFileSync(resolve(root, '.git'), 'utf8'))?.[1]?.trim()
     if (!link) return undefined
-    const worktreeDir = resolve(root, link)
+    // Resolved first: the paths in it are relative to where the folder really is, not to a symlink that leads there.
+    const worktreeDir = canonical(resolve(root, link))
     const back = resolve(worktreeDir, readFileSync(resolve(worktreeDir, 'gitdir'), 'utf8').trim())
-    if (canonical(back) !== canonical(resolve(root, '.git'))) return undefined
+    // Not the `.git` files themselves: a planted one can be a symlink to a real one.
+    if (canonical(dirname(back)) !== root) return undefined
     const commonDir = resolve(worktreeDir, readFileSync(resolve(worktreeDir, 'commondir'), 'utf8').trim())
+    if (canonical(resolve(commonDir, 'worktrees')) !== dirname(worktreeDir)) return undefined
     return basename(commonDir) === '.git' ? canonical(dirname(commonDir)) : undefined
   } catch {
     return undefined // a submodule, or a stale link: the directory is its own project

@@ -190,6 +190,7 @@ std::string neutralize_xml(const std::string & text) {
         "profile",
         "memory",
         "system",
+        "docs",
         "user",
     };
     std::string out;

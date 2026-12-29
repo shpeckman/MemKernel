@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -90,6 +90,45 @@ describe('project identity', () => {
     mkdirSync(evil)
     writeFileSync(join(evil, '.git'), readFileSync(join(linked, '.git')))
     expect(projectRoot(evil)).toBe(evil)
+  })
+
+  it('is not claimed by a folder that brings its own worktree data', () => {
+    const base = temp()
+    const main = join(base, 'main')
+    mkdirSync(main)
+    git(main, 'init', '-q')
+
+    const evil = join(base, 'evil')
+    mkdirSync(join(evil, 'fake'), { recursive: true })
+    writeFileSync(join(evil, '.git'), 'gitdir: fake\n')
+    writeFileSync(join(evil, 'fake', 'gitdir'), '../.git\n')
+    writeFileSync(join(evil, 'fake', 'commondir'), '../../main/.git\n')
+    expect(projectRoot(evil)).toBe(evil)
+  })
+
+  it.skipIf(process.platform === 'win32')('is not claimed through symlinks to a real worktree', () => {
+    const base = temp()
+    const main = join(base, 'main')
+    const linked = join(base, 'linked')
+    mkdirSync(main)
+    git(main, 'init', '-q')
+    git(main, 'commit', '-q', '--allow-empty', '-m', 'x')
+    git(main, 'worktree', 'add', '-q', linked)
+
+    const file = join(base, 'file')
+    mkdirSync(file)
+    symlinkSync('../linked/.git', join(file, '.git'))
+    expect(projectRoot(file)).toBe(file)
+
+    // As `git worktree add --relative-paths` writes it.
+    writeFileSync(join(main, '.git', 'worktrees', 'linked', 'gitdir'), '../../../../linked/.git\n')
+    writeFileSync(join(linked, '.git'), 'gitdir: ../main/.git/worktrees/linked\n')
+    expect(projectRoot(linked)).toBe(main)
+    const folder = join(base, 'evil', 'linked')
+    mkdirSync(folder, { recursive: true })
+    symlinkSync('../main', join(base, 'evil', 'main'))
+    writeFileSync(join(folder, '.git'), 'gitdir: ../main/.git/worktrees/linked\n')
+    expect(projectRoot(folder)).toBe(folder)
   })
 })
 

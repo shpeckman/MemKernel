@@ -1,0 +1,12 @@
+# The source distribution holds what is needed to build cpp/ and to run the tests, and no binaries.
+include CHANGELOG.md README.zh-CN.md
+graft benchmarks
+graft configs
+graft cpp
+graft docs
+graft examples
+graft include
+graft scripts
+graft tests
+prune cpp/build
+global-exclude __pycache__/* *.py[cod] *.so *.dll *.dylib *.lib *.exp *.pdb *.obj *.npz *.tmp
