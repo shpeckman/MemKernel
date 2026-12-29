@@ -17,7 +17,7 @@ import pytest
 
 from memkernel import common, llm
 from memkernel._native import neutralize_xml
-from memkernel.config import LLMConfig
+from memkernel.config import LLMConfig, MemKernelConfig
 from memkernel.llm import LLMRequestError, OpenAICompatibleClient, build_llm_client
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -359,19 +359,39 @@ def test_untrusted_text_cannot_forge_a_docs_block(neutralize, text: str, expecte
 
 
 # ------------------------------------------------------------------ API keys
-@pytest.mark.parametrize("configured, used", [("MY_GO_KEY", "MY_GO_KEY"), (LLMConfig.api_key_env, "OPENCODE_API_KEY")])
-def test_go_client_reads_the_configured_key_variable(monkeypatch, configured: str, used: str):
-    built = []
+@pytest.fixture
+def built(monkeypatch) -> list:
+    """Collects the native configs of all clients, which are not really built."""
+    configs = []
 
     class Recorder:
         chat_url = ""
 
         def __init__(self, cfg, override_fn=None):
-            built.append(cfg)
+            configs.append(cfg)
 
     monkeypatch.setattr(llm._N, "LLMClient", Recorder)
+    return configs
+
+
+@pytest.mark.parametrize("configured, used", [("MY_GO_KEY", "MY_GO_KEY"), (LLMConfig.api_key_env, "OPENCODE_API_KEY")])
+def test_go_client_reads_the_configured_key_variable(built, configured: str, used: str):
     build_llm_client(LLMConfig(provider="opencode_go", base_url=llm.OPENCODE_GO_BASE, api_key_env=configured))
     assert built[0].api_key_env == used
+
+
+def switchable_configs() -> dict:
+    presets = {name: MemKernelConfig.from_preset(128, provider=name) for name in ("openai_compatible", "deepseek")}
+    return {**{p.name: MemKernelConfig.from_file(p) for p in sorted((ROOT / "configs").glob("*.json"))}, **presets}
+
+
+@pytest.mark.parametrize("name", list(switchable_configs()))
+def test_a_config_switched_to_go_does_not_send_the_key_of_its_old_provider(built, monkeypatch, tmp_path: Path, name: str):
+    monkeypatch.chdir(tmp_path)  # no .env file
+    monkeypatch.setenv("MEMKERNEL_PROVIDER", "opencode_go")
+    monkeypatch.setenv("MEMKERNEL_BASE_URL", f"{llm.OPENCODE_GO_BASE}/openai/v1")
+    build_llm_client(switchable_configs()[name].apply_env_overrides().llm)
+    assert built[0].api_key_env == "OPENCODE_API_KEY"
 
 
 @pytest.mark.parametrize("in_env, used", [({}, "from-dotenv"), ({"TEST_API_KEY": "from-env"}, "from-env")])
