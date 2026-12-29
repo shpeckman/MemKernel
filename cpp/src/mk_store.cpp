@@ -1664,7 +1664,7 @@ public:
         EvictionKey worst_key;
         for (const auto & v : ranking_->values) {
             if (!is_active(v.iid) || protected_[v.iid] || v.band > max_band) continue;
-            if (!allow_core && meta_tier(items_[v.iid].meta) == ItemTier::CORE) continue;
+            if (!allow_core && is_core(items_[v.iid])) continue;
             const EvictionKey k = key_of(v);
             if (!worst || k < worst_key) {
                 worst = &v;
@@ -1748,7 +1748,7 @@ public:
         std::optional<double> lowest;
         for (const auto & v : ranking_->values) {
             if (v.iid == st_.style_item_id_ || (items_[v.iid].flags & kIfHistory) != 0) continue;
-            if (meta_tier(items_[v.iid].meta) == ItemTier::CORE) continue;
+            if (is_core(items_[v.iid])) continue;
             const double value = std::get<1>(key_of(v));
             if (!lowest || value < *lowest) lowest = value;
         }
@@ -1756,7 +1756,7 @@ public:
     }
 
 private:
-    static constexpr int32_t kTopBand = 4;
+    static constexpr int32_t kTopBand = 6;
 
     // The parts of an eviction key that stay the same while other items go.
     struct Value {
@@ -1772,16 +1772,23 @@ private:
     };
 
     int32_t band_of(const ItemRec & it) const {
-        const ItemSrc src = meta_src(it.meta);
+        // Lower bands go first. What a tool says never outlasts what the user said, whatever tier it was given.
+        static constexpr int32_t kBands[4][3] = {
+            // U  T  A
+            {kTopBand, 2, kTopBand},  // CORE
+            {5, 2, 4},                // DURABLE
+            {3, 1, 0},                // EVENT
+            {0, 0, 0},                // BUFFER
+        };
         if ((it.flags & kIfHistory) != 0) return -1;
         if (!st_.cfg_.use_tier_eviction) return 0;
-        switch (meta_tier(it.meta)) {
-            case ItemTier::BUFFER:  return 0;
-            case ItemTier::EVENT:   return src == ItemSrc::A ? 0 : 1;
-            case ItemTier::DURABLE: return meta_owner(it.meta) == ItemOwner::TOOL || src != ItemSrc::U ? 2 : 3;
-            case ItemTier::CORE:    break;
-        }
-        return kTopBand;
+        const int32_t band = kBands[static_cast<size_t>(meta_tier(it.meta))][static_cast<size_t>(meta_src(it.meta))];
+        const bool of_tool = meta_tier(it.meta) == ItemTier::DURABLE && meta_owner(it.meta) == ItemOwner::TOOL;
+        return of_tool ? std::min(band, 4) : band;
+    }
+
+    static bool is_core(const ItemRec & it) {
+        return meta_tier(it.meta) == ItemTier::CORE && meta_src(it.meta) != ItemSrc::T;
     }
 
     void rank() {
