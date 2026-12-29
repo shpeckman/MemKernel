@@ -1,6 +1,6 @@
-# Builds, tests and packages the CPU binaries for Windows and Linux. A v* tag also gets a DRAFT release.
+# Builds, tests and packages the CPU binaries for Linux x86_64. A v* tag also gets a DRAFT release.
 # The complete set of release assets is only made for a tag or by hand (Actions > build > Run workflow).
-# macOS and CUDA packages are not built here: see docs/releasing.md.
+# Packages for other systems and for CUDA are not built here: see docs/releasing.md.
 name: build
 
 on:
@@ -39,32 +39,9 @@ env:
 
 jobs:
   build:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    name: Linux x86_64 CPU
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows x64 CPU
-            os: windows-2022
-            dir: win
-            llama_build: build-memkernel-win
-            variant: cpu
-            llama_flags: -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX_VNNI=OFF
-          - name: Linux x86_64 CPU
-            os: ubuntu-24.04
-            dir: linux
-            llama_build: build-memkernel
-            variant: cpu
-            llama_flags: -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX_VNNI=OFF
-          - name: Linux aarch64 CPU
-            os: ubuntu-24.04-arm
-            dir: linux
-            llama_build: build-memkernel
-            variant: cpu
-            # Fixed baseline instead of the runner's own CPU; dot product is what speeds up the Q8 models
-            llama_flags: -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16
     defaults:
       run:
         shell: bash
@@ -88,17 +65,6 @@ jobs:
       - name: Install build and test dependencies
         run: python -m pip install --disable-pip-version-check numpy nanobind==3.1.0 pytest pyyaml "setuptools>=77.0"
 
-      - name: Load the MSVC environment
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object {
-            $name, $value = $_ -split '=', 2
-            [Environment]::GetEnvironmentVariable($name) -cne $value
-          } | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "CC=cl", "CXX=cl" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-
       - name: Get the llama.cpp fork next to the repository
         run: |
           git init -q ../llama.cpp
@@ -109,21 +75,18 @@ jobs:
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: &llama_libs |
-            ${{ runner.workspace }}/llama.cpp/${{ matrix.llama_build }}/bin
-            ${{ runner.workspace }}/llama.cpp/${{ matrix.llama_build }}/src/*.lib
-            ${{ runner.workspace }}/llama.cpp/${{ matrix.llama_build }}/ggml/src/*.lib
+          path: &llama_libs ${{ runner.workspace }}/llama.cpp/build-memkernel/bin
           # Any change to this file (flags, runner) rebuilds llama.cpp
-          key: llama-${{ matrix.os }}-${{ env.LLAMA_CPP_COMMIT }}-${{ hashFiles('.github/workflows/build.yml') }}
+          key: llama-ubuntu-24.04-${{ env.LLAMA_CPP_COMMIT }}-${{ hashFiles('.github/workflows/build.yml') }}
 
       - name: Build llama.cpp
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          cmake -S ../llama.cpp -B ../llama.cpp/${{ matrix.llama_build }} -G Ninja \
+          cmake -S ../llama.cpp -B ../llama.cpp/build-memkernel -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_CCACHE=OFF \
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF \
-            ${{ matrix.llama_flags }}
-          cmake --build ../llama.cpp/${{ matrix.llama_build }} --target llama
+            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX_VNNI=OFF
+          cmake --build ../llama.cpp/build-memkernel --target llama
 
       - name: Save the llama.cpp build
         if: steps.cache.outputs.cache-hit != 'true'
@@ -134,23 +97,22 @@ jobs:
 
       - name: Build MemKernel
         run: |
-          cmake -S cpp -B build/${{ matrix.dir }} -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DPython_EXECUTABLE="$(python -c 'import sys; print(sys.executable.replace("\\", "/"))')" \
-            -DLLAMA_CPP_DIR="$PWD/../llama.cpp" -DLLAMA_CPP_BUILD_DIR="$PWD/../llama.cpp/${{ matrix.llama_build }}"
-          cmake --build build/${{ matrix.dir }}
+          cmake -S cpp -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPython_EXECUTABLE="$(which python)" \
+            -DLLAMA_CPP_DIR="$PWD/../llama.cpp" -DLLAMA_CPP_BUILD_DIR="$PWD/../llama.cpp/build-memkernel"
+          cmake --build build/linux
 
       - name: Run test_capi
-        run: PATH="$PWD/../llama.cpp/${{ matrix.llama_build }}/bin:$PATH" build/${{ matrix.dir }}/test_capi
+        run: PATH="$PWD/../llama.cpp/build-memkernel/bin:$PATH" build/linux/test_capi
 
       # Exits with an error on any data race. The sysctl is for sanitizers that cannot start with the
       # address randomization of newer kernels.
       - name: Run test_capi with ThreadSanitizer
-        if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo sysctl -q vm.mmap_rnd_bits=28
           cmake -S cpp -B build/tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DMK_BUILD_PYTHON=OFF \
             -DCMAKE_C_FLAGS=-fsanitize=thread -DCMAKE_CXX_FLAGS=-fsanitize=thread \
-            -DLLAMA_CPP_DIR="$PWD/../llama.cpp" -DLLAMA_CPP_BUILD_DIR="$PWD/../llama.cpp/${{ matrix.llama_build }}"
+            -DLLAMA_CPP_DIR="$PWD/../llama.cpp" -DLLAMA_CPP_BUILD_DIR="$PWD/../llama.cpp/build-memkernel"
           cmake --build build/tsan
           build/tsan/test_capi
 
@@ -158,14 +120,12 @@ jobs:
         run: python -m pytest -rs
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: matrix.os == 'ubuntu-24.04'
         with:
           node-version: "24"
           package-manager-cache: false
 
       # Here and not in dsh-plugin.yml, because the service needs the compiled module.
       - name: Test the dsh plugin with the real service
-        if: matrix.os == 'ubuntu-24.04'
         working-directory: integrations/dsh
         env:
           MEMKERNEL_PYTHON: python
@@ -176,7 +136,7 @@ jobs:
       # Asks DeepSeek nine questions, so it needs a DEEPSEEK_API_KEY repository secret and is skipped without one.
       # Not for pull requests, whose code must not see the key, nor for tags: an API outage must not block a release.
       - name: Check real replies
-        if: matrix.os == 'ubuntu-24.04' && github.event_name != 'pull_request' && github.ref_type != 'tag'
+        if: github.event_name != 'pull_request' && github.ref_type != 'tag'
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           MEMKERNEL_LIVE_TESTS: "1"
@@ -190,10 +150,9 @@ jobs:
       - name: Package
         run: |
           python scripts/package_release.py wheel
-          python scripts/package_release.py sdk --variant ${{ matrix.variant }}
+          python scripts/package_release.py sdk --variant cpu
 
       # The build trees are moved away first, so anything that still points at them fails here.
-      # Not bash: in Git Bash on Windows, /usr/bin/link would shadow the MSVC linker.
       - name: Check the packages in a clean environment
         shell: python
         run: |
@@ -204,7 +163,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: build-${{ matrix.os }}
+          name: build-linux-x86_64
           path: dist/*
           if-no-files-found: error
 
@@ -231,7 +190,7 @@ jobs:
           python3 scripts/package_release.py notes > notes.md
           (cd dist && sha256sum --check SHA256SUMS.txt)
           ls -l dist
-          test "$(ls dist | wc -l)" -eq 8  # 3 wheels, 3 SDK archives, source, checksums
+          test "$(ls dist | wc -l)" -eq 4  # wheel, SDK archive, source, checksums
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets

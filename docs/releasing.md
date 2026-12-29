@@ -1,6 +1,6 @@
 # Cutting a release
 
-The `build` workflow builds, tests and packages the CPU binaries (Windows, Linux on x86_64 and aarch64). Pushing a `v*` tag also puts them in a **draft** release. The CUDA archives are built and tested on your own machine and added to the draft by hand. There are no macOS packages: GitHub's macOS runners are often not available, so Macs build from source.
+The `build` workflow builds, tests and packages the CPU binaries for Linux x86_64. Pushing a `v*` tag also puts them in a **draft** release. The CUDA archives are built and tested on your own machine and added to the draft by hand. CI builds nothing for Windows, aarch64 or macOS: users there build from source, unless you package a build on such a machine with `scripts/package_release.py` and add it like the CUDA archives.
 
 ## 1. Prepare `main`
 
@@ -22,7 +22,7 @@ git tag v1.2.1
 git push origin v1.2.1
 ```
 
-When the workflow finishes, the draft holds three wheels, three SDK archives, the source archive and `SHA256SUMS.txt`. Nobody else can see it yet.
+When the workflow finishes, the draft holds the wheel, the SDK archive, the source archive and `SHA256SUMS.txt`. Nobody else can see it yet.
 
 If GitHub had no free runner ("The job was not acquired by Runner"), choose **Re-run failed jobs**; nothing else needs repeating. If the build itself failed, delete the tag, fix the problem and tag again. If a draft already exists, delete it first: the workflow never overwrites a release.
 
@@ -58,13 +58,13 @@ gh release upload v1.2.1 release/*cuda13* release/SHA256SUMS.txt --clobber
 
 ## 4. Publish
 
-Edit the notes in the draft, including what was tested and what was not, check that it lists ten assets (eight without the CUDA archives), then publish it on GitHub or with:
+Edit the notes in the draft, including what was tested and what was not, check that it lists six assets (four without the CUDA archives), then publish it on GitHub or with:
 
 ```bash
 gh release edit v1.2.1 --draft=false
 ```
 
-Then update the install links in `README.md` and `README.zh-CN.md` on `main`. Copy the exact wheel names from the release, because a new version number alone is not enough: the `manylinux_2_XX` part of the Linux names (x86_64 and aarch64) is the glibc version that the binaries need and can change with the build machine.
+Then update the install links in `README.md` and `README.zh-CN.md` on `main`. Copy the exact wheel name from the release, because a new version number alone is not enough: the `manylinux_2_XX` part is the glibc version that the binaries need and can change with the build machine.
 
 ```bash
 gh release view v1.2.1 --json assets --jq '.assets[].name | select(endswith(".whl"))'
@@ -72,11 +72,11 @@ gh release view v1.2.1 --json assets --jq '.assets[].name | select(endswith(".wh
 
 ## What CI does and does not test
 
-Each platform runs `test_capi` and `pytest`. It then installs the finished wheel in a clean environment, compiles `test_capi.c` against the finished SDK archive, and checks that no binary depends on a build path or an unexpected library.
+CI runs only on Linux x86_64. It runs `test_capi` and `pytest`, then installs the finished wheel in a clean environment, compiles `test_capi.c` against the finished SDK archive, and checks that no binary depends on a build path or an unexpected library.
 
-CI has no GGUF models and no real GPU, so the tests that load models skip themselves. Embedding and reranking on CUDA, on Metal and on the CPU have to be checked by hand, and so does everything on macOS.
+CI has no GGUF models and no real GPU, so the tests that load models skip themselves. Embedding and reranking on CUDA, on Metal and on the CPU have to be checked by hand, and so does everything on Windows, aarch64 and macOS.
 
-The Linux x86_64 build also asks DeepSeek nine questions and checks the replies and its prompt cache, if the repository has a `DEEPSEEK_API_KEY` secret (`gh secret set DEEPSEEK_API_KEY`). Pull requests and tags skip this check.
+The build also asks DeepSeek nine questions and checks the replies and its prompt cache, if the repository has a `DEEPSEEK_API_KEY` secret (`gh secret set DEEPSEEK_API_KEY`). Pull requests and tags skip this check.
 
 ### A runner on your own computer
 
