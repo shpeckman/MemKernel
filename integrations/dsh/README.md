@@ -123,6 +123,7 @@ If the service is down or slow, dsh works as usual without memory and prints one
 |---|---|
 | `cannot reach MemKernel`, `no MemKernel token` | Start `memkernel serve`. |
 | `did not answer within 8000 ms` | Raise `timeoutMs`. |
+| `is not the MemKernel service of` | Another program uses the port: stop it, or give the service and `port` in the settings another one. After going back to an older service, delete `proves-identity` in the data folder. |
 | `cannot store new memories` | The model from step 3 fails, often because of a missing API key. |
 
 More in the [full guide](https://github.com/flufy3d/MemKernel/blob/main/docs/dsh.md#problems). Questions and bugs: [GitHub issues](https://github.com/flufy3d/MemKernel/issues).
