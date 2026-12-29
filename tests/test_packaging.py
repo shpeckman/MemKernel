@@ -40,6 +40,11 @@ def build(source: Path, kind: str) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, "-c", code, source.parent], cwd=source, env=env, capture_output=True, text=True)
 
 
+def run_without_site(code: str, *args, **kw) -> subprocess.CompletedProcess:
+    """Runs `code` in a Python that does not see installed packages, so not an installed memkernel either."""
+    return subprocess.run([sys.executable, "-S", "-c", code, *args], capture_output=True, text=True, **kw)
+
+
 def test_wheel_holds_the_compiled_module(source):
     (source / "memkernel" / NATIVE).write_bytes(b"compiled for this Python")
     done = build(source, "wheel")
@@ -73,7 +78,7 @@ def test_editable_install_uses_the_module_in_the_source_tree(source, built_befor
     code = ("import sys, site, importlib.util; site.addsitedir(sys.argv[1]); "
             "print(*importlib.util.find_spec('memkernel').submodule_search_locations)")
     env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "PYTHONPATH")}
-    found = subprocess.run([sys.executable, "-c", code, site], cwd=source.parent, env=env, capture_output=True, text=True)
+    found = run_without_site(code, site, cwd=source.parent, env=env)
     assert found.returncode == 0, found.stderr
     assert (Path(found.stdout.strip()) / NATIVE).read_bytes() == b"compiled again after the install"
 
@@ -92,7 +97,7 @@ def test_sdist_can_be_built_and_tested(source):
 
 def test_import_without_the_compiled_module_says_what_is_missing(source):
     env = {**{k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}, "PYTHONPATH": str(source)}
-    done = subprocess.run([sys.executable, "-c", "import memkernel"], cwd=source.parent, env=env, capture_output=True, text=True)
+    done = run_without_site("import memkernel", cwd=source.parent, env=env)
     assert done.returncode != 0
     assert "memkernel._native is missing" in done.stderr and "build cpp/" in done.stderr
     assert "circular import" not in done.stderr
