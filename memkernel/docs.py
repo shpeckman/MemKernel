@@ -11,8 +11,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import subprocess
+import tempfile
 import threading
+import warnings
+import weakref
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
@@ -31,8 +36,14 @@ DOCS_SYS = (
 )
 PREFIX_SYS = "`<docs>` below holds the user's own documentation, each file under its name. " + _DOCS_RULES
 MAX_INDEX_KB = 4096
+NAME_DIGITS = 3  # of a doc id: these stand for its name, the others for its folder
 FACTS_VERSION = "1"  # change it to have all facts written anew
 MIN_PART_TOKENS = 48  # a smaller rest of the budget is not worth a cut-off part
+GIT_SECONDS = 30.0  # for one git call
+GIT_PLAIN = ("core.quotepath", "color.ui", "color.diff", "color.grep", "diff.noprefix", "diff.mnemonicprefix")  # all off
+# The git settings that decide which files are ignored and how they are compared. Nothing else is taken over
+# from the configuration of a docs folder, because most other settings can name a program to run.
+GIT_SETTINGS = ("autocrlf", "eol", "excludesfile", "filemode", "ignorecase", "precomposeunicode", "symlinks")
 
 
 @dataclass(frozen=True)
@@ -46,7 +57,7 @@ class Line:
 
 @dataclass
 class Doc:
-    """One indexed file. `id` is a hash of repository name and path, so it survives edits."""
+    """One indexed file. `id` stands for its place on disk, so it survives edits."""
 
     id: str
     name: str
@@ -71,6 +82,10 @@ class Doc:
             out.insert(0, Line(f"{head}{tags} {self.description}"))
         return out + [Line(f"{head}#{h} {self.title}: {h}", h) for h in dict.fromkeys(open_headings) if h]
 
+    def fact_sections(self) -> dict[str, tuple[str, str]]:
+        """Return the sections that facts can be written about, by key: all that hold more than headings."""
+        return {self.section_key(h, t): (h, t) for h, t in self.sections if _says_something(t)}
+
     def section_key(self, heading: str, text: str) -> str:
         """Return the hash that ties facts to exactly this text."""
         raw = "\0".join((FACTS_VERSION, self.name, self.title, heading, text))
@@ -81,8 +96,10 @@ class Doc:
 class FactFile:
     """What is known about one doc: facts per section key, and names it uses that left the code."""
 
-    facts: dict[str, list[str]] = field(default_factory=dict)
+    facts: dict[str, list[str]] = field(default_factory=dict)  # empty for a section that states none
     outdated: dict[str, str] = field(default_factory=dict)  # name -> what happened to it
+    unfinished: list[str] = field(default_factory=list)  # keys of sections to ask again for what is missing
+    checked: bool = False  # whether a check has replaced the notes of version 1.4.0
 
     @staticmethod
     def path(folder: str, doc_id: str) -> Path:
@@ -92,15 +109,39 @@ class FactFile:
     def load(cls, folder: str, doc_id: str) -> "FactFile":
         try:
             data = json.loads(cls.path(folder, doc_id).read_text(encoding="utf-8"))
-            return cls(dict(data["facts"]), dict(data["outdated"]))
-        except (OSError, ValueError, KeyError, TypeError):
+            return cls(dict(data["facts"]), dict(data["outdated"]), list(data.get("unfinished", ())),
+                       data.get("checked") is True)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return cls()
+
+    @classmethod
+    def of(cls, folder: str, doc: Doc) -> "FactFile":
+        """Return what is known about `doc`. Without facts of its own it gets those of equal sections in a doc of
+        the same name, which was in another folder or was written by an earlier version."""
+        known = cls.load(folder, doc.id)
+        if not known.facts:
+            keys = doc.fact_sections()
+            for path in sorted(Path(folder).expanduser().glob(f"{doc.id[:NAME_DIGITS]}*.json")):
+                other = cls.load(folder, path.stem)
+                known.facts.update((k, f) for k, f in other.facts.items() if k in keys)
+                known.unfinished += [k for k in other.unfinished if k in keys and k not in known.unfinished]
+        return known
+
+    def lacks_earlier_notes(self, folder: str, doc: Doc) -> bool:
+        """Whether version 1.4.0 left notes on names in `doc` that no check has replaced yet. They are not used,
+        because its files do not tell which of several docs with the same name they are about."""
+        if self.checked or self.outdated:
+            return False
+        earlier = self.load(folder, hashlib.sha256(doc.name.encode("utf-8")).hexdigest()[:8]).outdated
+        text = "\n".join(t for _, t in doc.sections) if earlier else ""
+        return any(mentions(text, name) for name in earlier)
 
     def save(self, folder: str, doc: Doc) -> None:
         path = self.path(folder, doc.id)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        data = {"file": doc.name, "facts": self.facts, "outdated": self.outdated}
+        data = {"file": doc.name, "facts": self.facts, "outdated": self.outdated, "unfinished": self.unfinished,
+                "checked": self.checked}
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         tmp.replace(path)
 
@@ -195,30 +236,159 @@ def split_sections(body: str) -> list[tuple[str, str]]:
     return [(h, "\n".join(ls).strip()) for h, ls in parts if any(ln.strip() for ln in ls)]
 
 
-def _git(root: Path, *args: str) -> str:
-    """Return what git prints, never colored, or "" if it fails."""
-    plain = [a for key in ("ui", "diff", "grep") for a in ("-c", f"color.{key}=false")]
+def _says_something(text: str) -> bool:
+    """Whether Markdown holds more than headings."""
+    return any(kind != "prose" or (ln.strip() and not (ln[:1] == "#" and ln.lstrip("#")[:1] in ("", " ", "\t")))
+               for ln, kind in mark_code(text))
+
+
+class GitError(RuntimeError):
+    """A git call that failed or took too long, so its answer is not known."""
+
+
+def _run_git(folder: Path, env: dict[str, str], seconds: float, settings: Sequence[str], *args: str, no: Sequence[int] = ()) -> str:
+    """Return what git prints. `no` lists the exit codes that stand for an empty answer instead of a failure."""
     try:
-        got = subprocess.run(["git", "-C", str(root), *plain, *args], capture_output=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return got.stdout.decode("utf-8", "replace") if got.returncode == 0 else ""
+        got = subprocess.run(["git", "-C", str(folder), *settings, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                             timeout=seconds, env=env)
+    except subprocess.TimeoutExpired:
+        raise GitError(f"git {args[0]} took longer than {seconds:g} s") from None
+    except OSError as e:
+        raise GitError(f"cannot run git: {e.strerror or e}") from e
+    if got.returncode not in (0, *no):
+        why = got.stderr.decode("utf-8", "replace").strip().split("\n", 1)[0]
+        raise GitError(f"git {args[0]} failed: {why or f'exit code {got.returncode}'}")
+    return got.stdout.decode("utf-8", "replace")
 
 
-def _markdown_files(root: Path) -> Iterator[Path]:
-    """Yield the `.md` files below `root`: what git tracks or would add, or outside git all but hidden folders."""
-    listed = [root / n for n in _git(root, "ls-files", "-coz", "--exclude-standard", "--", "*.md").split("\0") if n]
-    # In a repository an empty list means that all files are ignored, or that git failed: never read them then.
-    if not listed and not any((p / ".git").exists() for p in (root, *root.parents)):
-        listed = [p for p in root.rglob("*.md") if not any(s.startswith(".") for s in p.relative_to(root).parts)]
-    for path in sorted(set(listed)):
-        if path.is_file() and path.resolve().is_relative_to(root):  # no links out of the folder
-            yield path
+class Repository:
+    """Reads the git repository around a folder without running anything that its files or its settings name.
+
+    The calls know no branches and no `HEAD`: pass `head()` instead.
+    """
+
+    def __init__(self, folder: Path, seconds: float = GIT_SECONDS):
+        self.folder = folder = folder.resolve()
+        self.seconds = seconds
+        # Passed on explicitly: os.environ has no variables that native code set, for example from a .env file.
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="none")
+        self._plain = env  # only for rev-parse and config, which just read
+        told = _run_git(folder, env, seconds, (), "rev-parse", "--show-object-format", "--is-shallow-repository",
+                        "--absolute-git-dir", "--git-common-dir", "--show-toplevel").removesuffix("\n").split("\n")
+        if len(told) != 5:
+            raise GitError(f"git does not describe the repository of {folder}")
+        objects, shallow, git_dir, common_dir, top = told
+        self.top = Path(top).resolve()
+        if not folder.is_relative_to(self.top):
+            raise GitError(f"the repository of {folder} keeps its files in {self.top}")
+        self.shallow = shallow == "true"
+        kept = _run_git(folder, env, seconds, (), "config", "-z", "--get-regexp",
+                        rf"^(core\.({'|'.join(GIT_SETTINGS)})|remote\..*\.promisor|extensions\.partialclone)$", no=(1,))
+        settings = [kv.partition("\n") for kv in kept.split("\0") if kv]
+        self.partial = any(not key.startswith("core.") for key, _, _ in settings)  # file contents may be missing
+        # Git before 2.32 still reads the user's own settings, which may change how the output looks.
+        self._settings = [a for name in GIT_PLAIN for a in ("-c", f"{name}=false")]
+        for key, eq, value in settings:
+            if key.startswith("core."):
+                self._settings += ["-c", f"{key}={value if eq else 'true'}"]
+        # Git takes settings, hooks and attributes from the common folder, so it gets one that has none.
+        common = (folder / common_dir).resolve()
+        try:
+            own = Path(tempfile.mkdtemp(prefix="memkernel-git-"))
+            weakref.finalize(self, shutil.rmtree, own, ignore_errors=True)
+            (own / "refs").mkdir()
+            (own / "info").mkdir()
+            (own / "none").touch()
+            (own / "config").write_text("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"
+                                        if objects == "sha256" else "[core]\n\trepositoryformatversion = 0\n", encoding="utf-8")
+            if (common / "info" / "exclude").is_file():
+                shutil.copyfile(common / "info" / "exclude", own / "info" / "exclude")
+        except OSError as e:
+            raise GitError(f"cannot prepare the git calls for {folder}: {e}") from e
+        self._env = {**env, "GIT_DIR": git_dir, "GIT_COMMON_DIR": str(own), "GIT_OBJECT_DIRECTORY": str(common / "objects"),
+                     "GIT_WORK_TREE": top, "GIT_CONFIG_GLOBAL": str(own / "none"), "GIT_CONFIG_NOSYSTEM": "1"}
+
+    @classmethod
+    def around(cls, folder: Path, seconds: float = GIT_SECONDS) -> Optional["Repository"]:
+        """Return the repository that `folder` is in, or None if it is in none. Each git call may take `seconds`."""
+        return cls(folder, seconds) if any((p / ".git").exists() for p in (folder, *folder.parents)) else None
+
+    def head(self) -> str:
+        """Return the hash of the checked-out commit, or "" if there is none yet."""
+        return _run_git(self.folder, self._plain, self.seconds, (), "rev-parse", "-q", "--verify", "HEAD", no=(1,)).strip()
+
+    def git(self, *args: str, no: Sequence[int] = ()) -> str:
+        """Return what git prints, never colored. Raises a GitError if it fails, except with an exit code in `no`."""
+        return _run_git(self.folder, self._env, self.seconds, self._settings, *args, no=no)
+
+    def diff(self, commit: str, *args: str) -> str:
+        """Return how the files on disk differ from `commit`. Submodules are left out: git would run in them as well."""
+        return self.git("diff", "--ignore-submodules=all", "-U0", "--no-renames", commit, *args)
+
+    def lines(self, *args: str) -> Iterator[str]:
+        """Yield the lines git prints as they come. Raises a GitError if it fails or takes too long."""
+        late = threading.Event()
+        with tempfile.TemporaryFile() as err:
+            try:
+                proc = subprocess.Popen(["git", "-C", str(self.folder), *self._settings, *args], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=err, env=self._env)
+            except OSError as e:
+                raise GitError(f"cannot run git: {e.strerror or e}") from e
+            timer = threading.Timer(self.seconds, lambda: (late.set(), proc.kill()))
+            timer.daemon = True
+            timer.start()
+            with proc:
+                try:
+                    for raw in proc.stdout:
+                        yield raw.decode("utf-8", "replace").rstrip("\n")
+                    failed = proc.wait() != 0
+                finally:
+                    timer.cancel()
+                    proc.kill()  # nobody reads the rest
+            if failed:
+                err.seek(0)
+                why = err.readline().decode("utf-8", "replace").strip()
+                raise GitError(f"git {args[0]} took longer than {self.seconds:g} s" if late.is_set() else f"git {args[0]} failed: {why}")
+
+
+def docs_root(folder: str | Path) -> Path:
+    """Return the full path of a docs folder. Raises a ValueError if there is none."""
+    root = Path(folder).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"docs folder {folder} does not exist")
+    return root
+
+
+class DocsFolder:
+    """A folder of Markdown docs, in a git repository or on its own."""
+
+    def __init__(self, folder: str | Path, seconds: float = GIT_SECONDS):
+        self.root = docs_root(folder)
+        self.repo = Repository.around(self.root, seconds)
+        self.top = self.repo.top if self.repo else self.root  # names of docs start here
+
+    def files(self) -> Iterator[Path]:
+        """Yield the `.md` files: what git tracks or would add, or outside git all but those in hidden folders."""
+        if self.repo:
+            names = self.repo.git("ls-files", "-coz", "--exclude-standard", "--", "*.md").split("\0")
+            listed = [self.root / n for n in names if n]
+        else:
+            listed = [p for p in self.root.rglob("*.md") if not any(s.startswith(".") for s in p.relative_to(self.root).parts)]
+        for path in sorted(set(listed)):
+            if os.path.isfile(path) and path.resolve().is_relative_to(self.root):  # no links out of the folder
+                yield path
 
 
 def repository(root: Path) -> Path:
     """Return the top level of the git repository around `root`, or `root` itself."""
-    return Path(_git(root, "rev-parse", "--show-toplevel").strip() or root).resolve()
+    return DocsFolder(root).top
+
+
+def _doc_id(name: str, path: Path) -> str:
+    """Return the id of the doc at `path`. Docs of the same name have ids that start alike."""
+    by_name, by_path = (hashlib.sha256(s.encode("utf-8")).hexdigest() for s in (name, path.as_posix()))
+    return by_name[:NAME_DIGITS] + by_path[: 8 - NAME_DIGITS]
 
 
 def read_doc(path: Path, top: Path) -> tuple[Optional[Doc], str]:
@@ -235,15 +405,25 @@ def read_doc(path: Path, top: Path) -> tuple[Optional[Doc], str]:
         return None, f"{name}: no {'title' if not title else 'description'}"
     tags = meta.get("tags") or []
     return Doc(
-        hashlib.sha256(name.encode("utf-8")).hexdigest()[:8], name, path, title, description,
+        _doc_id(name, path), name, path, title, description,
         tags.replace(",", " ").split() if isinstance(tags, str) else [C.clean_text(t) for t in tags if t],
         split_sections(body),
     ), ""
 
 
+def left_out(skipped: Sequence[str]) -> str:
+    """Return a line that tells which files are not used for answers, and why."""
+    more = f" and {len(skipped) - 8} more" if len(skipped) > 8 else ""
+    return f"{len(skipped)} files are not used for answers: {', '.join(skipped[:8])}{more}"
+
+
 def _neutralize(text: str) -> str:
     """Defuse tags that could end the `<docs>` block or imitate other prompt blocks."""
     return C._RE_DOCS_TAG.sub("[", C.neutralize_xml(text))
+
+
+class IndexTooLarge(ValueError):
+    """More doc lines than the largest index holds."""
 
 
 class DocIndex:
@@ -261,20 +441,27 @@ class DocIndex:
         self._outdated: dict[str, dict[str, str]] = {}
         self._prefix = ""  # all docs as one block, when they fit
         self._all_tokens = 0  # size of that block, also when it does not fit; 0 if never measured
-        self._stamp: Optional[list[tuple[str, int, int]]] = None
+        self._stamp: Optional[list[tuple[str, int, int, int]]] = None
         self._lock = threading.RLock()
-        self._roots: list[tuple[Path, Path]] = []  # (folder, repository top level)
-        for raw in config.roots:
-            root = Path(raw).expanduser().resolve()
-            if not root.is_dir():
-                raise ValueError(f"docs folder {raw} does not exist")
-            self._roots.append((root, repository(root)))
+        self._roots = [docs_root(folder) for folder in config.roots]
         self.refresh()
 
     def refresh(self) -> bool:
-        """Re-read the folders if a file was added, changed or removed. Returns whether anything changed."""
+        """Re-read the folders if a file was added, changed or removed. Returns whether anything changed.
+
+        Only the first time a problem raises an error. Later it is a warning, and answers go on with the docs
+        known so far, or without docs if they do not fit the index any more.
+        """
         with self._lock:
-            found = {p: top for root, top in self._roots if root.is_dir() for p in _markdown_files(root)}
+            first = self._stamp is None
+            try:
+                folders = [DocsFolder(root) for root in self._roots if root.is_dir()]
+                found = {p: folder.top for folder in folders for p in folder.files()}
+            except GitError as e:
+                if first:
+                    raise
+                warnings.warn(f"the docs were not read again: {e}", stacklevel=2)
+                return False
             facts_dir = Path(self.cfg.facts_dir).expanduser()
             stamp = []
             for p in [*found, *sorted(facts_dir.glob("*.json"))]:
@@ -282,23 +469,35 @@ class DocIndex:
                     st = p.stat()
                 except OSError:
                     continue
-                stamp.append((str(p), st.st_mtime_ns, st.st_size))
+                stamp.append((str(p), st.st_mtime_ns, st.st_ctime_ns, st.st_size))  # ctime: also new permissions
             if stamp == self._stamp:
                 return False
             self._scan(found)
-            lines = {}
+            lines, unchecked = {}, []
             for d in self.files.values():
-                known = FactFile.load(self.cfg.facts_dir, d.id)
+                known = FactFile.of(self.cfg.facts_dir, d) if self.cfg.facts else FactFile.load(self.cfg.facts_dir, d.id)
                 lines[d.id] = d.lines(known.facts if self.cfg.facts else None)
                 self._outdated[d.id] = known.outdated
+                if first and known.lacks_earlier_notes(self.cfg.facts_dir, d):
+                    unchecked.append(d.name)
+            if unchecked:
+                warnings.warn(f"answers do not say which names are outdated in {', '.join(unchecked[:8])}"
+                              + (f" and {len(unchecked) - 8} more" if len(unchecked) > 8 else "")
+                              + ": the notes are from an earlier version. Run `memkernel docs check` once", stacklevel=3)
             self._prefix = self._render_all()
             if self._prefix:
                 self._store, self._owner, self._lines = None, {}, {}
             elif lines != self._lines:
-                if not self._update(lines):
-                    self._build(lines)
-                self._lines = lines
-            self._stamp = stamp
+                try:
+                    if not self._update(lines):
+                        self._build(lines)
+                    self._lines = lines
+                except IndexTooLarge as e:
+                    if first:
+                        raise
+                    self.skipped.insert(0, f"all docs: {e}")
+                    warnings.warn(f"answers do not use the docs: {e}", stacklevel=2)
+            self._stamp = stamp  # also after a failure: trying again needs other files
             return True
 
     def _render_all(self) -> str:
@@ -373,8 +572,9 @@ class DocIndex:
         n_lines = sum(map(len, lines.values()))
         if not n_lines:
             return
-        kb = min(MAX_INDEX_KB, max(64, n_lines * 3 // 4))
-        while kb <= MAX_INDEX_KB:
+        kb = 0
+        while kb < MAX_INDEX_KB:
+            kb = min(MAX_INDEX_KB, kb * 2 or max(64, n_lines * 3 // 4))
             store = MemKernelStore(*self._models, config=replace(
                 self._store_cfg, capacity_kb=kb, capacity_bytes=None, tx_bytes=None))
             owner: dict[int, tuple[str, Line]] = {}
@@ -384,8 +584,7 @@ class DocIndex:
             if self._complete(store, owner, lines):
                 self._store, self._owner = store, owner
                 return
-            kb *= 2
-        raise ValueError(f"{n_lines} doc lines do not fit an index of {MAX_INDEX_KB} KB; index fewer folders")
+        raise IndexTooLarge(f"{n_lines} doc lines do not fit an index of {MAX_INDEX_KB} KB; index fewer folders")
 
     def read(self, query: str) -> DocsRead:
         """Return the facts and sections that fit `query`, within the token budgets."""

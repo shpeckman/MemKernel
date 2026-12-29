@@ -32,7 +32,7 @@ RERANK_DEFAULT_INSTRUCTION = "Given a question, retrieve the stored memory notes
 _RE_WS = re.compile(r"\s+")
 _RE_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _RE_XML_TAG = re.compile(
-    r"</?(?:profile|recalled_memory|tool_response|memory|system|user|assistant)\b[^>]*>",
+    r"</?(?:profile|recalled_memory|tool_response|memory|system|docs|user|assistant)\b[^>]*>",
     re.IGNORECASE,
 )
 _RE_DOCS_TAG = re.compile(r"<(?=/?docs)", re.IGNORECASE)
@@ -52,21 +52,46 @@ _RE_CODE_NAME = re.compile(  # A::B, CamelCase, .method, snake_case, 1.2, 30
 _RE_NORM_SEP = re.compile(r"[^\w\u4e00-\u9fff]+")
 
 
-def load_dotenv(path: Optional[Path] = None) -> None:
-    """Load key=value pairs from a local .env file without overriding existing env vars."""
-    candidates = [Path(path)] if path is not None else [Path.cwd() / ".env"]
-    for p in candidates:
-        if not p.exists():
-            continue
-        for raw in p.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k = k.strip()
-            v = v.strip().strip('"').strip("'")
-            if k and v:
-                os.environ.setdefault(k, v)
+# A .env file belongs to whoever wrote the current folder, so only these names are read from it.
+DOTENV_SETTINGS = frozenset({
+    "MEMKERNEL_CAPACITY_KB", "MEMKERNEL_MODEL", "MEMKERNEL_PROVIDER", "MEMKERNEL_WINDOW_K",
+    "MEMKERNEL_RETRIEVAL_BACKEND", "MEMKERNEL_BASE_URL",
+})
+DOTENV_KEY_SUFFIX = "_API_KEY"
+
+
+def _dotenv_value(raw: str) -> str:
+    """Return the value of a .env line without its quotes or its comment."""
+    v = raw.strip()
+    if v[:1] in ("'", '"') and (end := v.find(v[0], 1)) > 0:
+        return v[1:end]
+    if v.startswith("#"):
+        return ""
+    return v.replace("\t#", " #").split(" #", 1)[0].rstrip()
+
+
+def load_dotenv(path: Optional[Path] = None) -> dict[str, str]:
+    """Return the allowed settings of a .env file (default: in the current folder), and export its API keys.
+
+    A variable that is already set in the environment keeps its value. Names outside the allowlist are ignored.
+    """
+    p = Path(path) if path is not None else Path.cwd() / ".env"
+    found: dict[str, str] = {}
+    try:
+        text = p.read_text(encoding="utf-8-sig", errors="replace") if p.is_file() else ""
+    except OSError:
+        return found
+    for line in text.splitlines():
+        name, eq, raw = line.strip().partition("=")
+        name = name.removeprefix("export ").strip()
+        value = _dotenv_value(raw)
+        allowed = name in DOTENV_SETTINGS or name.endswith(DOTENV_KEY_SUFFIX)
+        if eq and value and allowed and not name.startswith("#") and "\0" not in line:
+            found.setdefault(name, value)
+    for name, value in found.items():
+        if name.endswith(DOTENV_KEY_SUFFIX):
+            os.environ.setdefault(name, value)
+    return found
 
 
 def now() -> str:

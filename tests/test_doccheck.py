@@ -1,7 +1,10 @@
 """Tests for facts from docs: writing, coverage, use in answers, and the check of docs against the code."""
 from __future__ import annotations
 
+import hashlib
+import json
 import subprocess
+import warnings
 from pathlib import Path
 
 import pytest
@@ -174,6 +177,19 @@ def test_names_the_code_never_had_or_lost_before_are_fine(repo):
     assert not SourceCheck(repo).check(repo / "guide.md").outdated
 
 
+def test_a_longer_word_with_the_name_in_it_does_not_hide_a_removal(repo):
+    code = (repo / "player.cr").read_text()
+    (repo / "player.cr").write_text(code + "def rewind\nend\n")
+    (repo / "guide.md").write_text(DOC + "\nThen `rewind`.\n")
+    _commit(repo, "add rewind")
+    (repo / "player.cr").write_text(code)
+    _commit(repo, "drop rewind")
+    (repo / "guide.md").write_text(DOC + "\nThen `rewind`.\n\nNo rewinding of `rewind_all` tapes.\n")
+    _commit(repo, "write about tapes")
+    (o,) = SourceCheck(repo).check(repo / "guide.md").outdated
+    assert o.name == "rewind" and "drop rewind" in o.why
+
+
 def test_changed_definitions_are_worth_a_look_moved_ones_are_not(repo):
     src = repo / "player.cr"
     src.write_text(src.read_text().replace("def seek_to(time)", "def seek_to(time, exact)"))
@@ -238,6 +254,229 @@ def test_names_the_code_only_used_are_a_weaker_hint(repo, capsys):
     _commit(repo, "drop ci")
     state = SourceCheck(repo).check(repo / "guide.md")
     assert not state.outdated and [o.name for o in state.maybe] == ["run_mode"]
+
+
+def test_projects_whose_folders_have_the_same_name_keep_their_own_facts(tmp_path, cfg):
+    docs = []
+    for place, text in (("one", DOC), ("two", DOC.replace("30 seconds", "45 seconds"))):
+        root = tmp_path / place / "app"
+        root.mkdir(parents=True)
+        (root / "guide.md").write_text(text)
+        docs.append(_doc(root))
+        write_facts(docs[-1], _llm(), cfg)
+    assert docs[0].id != docs[1].id
+    assert all(FactFile.load(cfg.facts_dir, d.id).facts.keys() == d.fact_sections().keys() for d in docs)
+    known = FactFile.load(cfg.facts_dir, docs[0].id)
+    known.outdated = {"seek_to": "was removed in abc1234"}
+    known.save(cfg.facts_dir, docs[0])
+    assert not FactFile.of(cfg.facts_dir, docs[1]).outdated
+
+
+@pytest.mark.parametrize("earlier", ["another folder", "version 1.4.0"])
+def test_paid_facts_follow_a_doc(tmp_path, cfg, earlier):
+    for place in ("one", "two"):
+        (tmp_path / place / "app").mkdir(parents=True)
+        (tmp_path / place / "app" / "guide.md").write_text(DOC)
+    old, new = _doc(tmp_path / "one" / "app"), _doc(tmp_path / "two" / "app")
+    write_facts(old, _llm(), cfg)
+    if earlier == "version 1.4.0":  # its ids were a hash of the name, and it noted no unfinished sections
+        path = FactFile.path(cfg.facts_dir, old.id)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        del data["unfinished"]
+        path.unlink()
+        name = hashlib.sha256(b"app/guide.md").hexdigest()[:8]
+        FactFile.path(cfg.facts_dir, name).write_text(json.dumps({**data, "outdated": {"seek_to": "was removed"}}), encoding="utf-8")
+    llm = _llm()
+    assert write_facts(new, llm, cfg).n_sections == 0 and not llm.calls
+    known = FactFile.load(cfg.facts_dir, new.id)
+    assert known.facts.keys() == new.fact_sections().keys() and not known.outdated
+
+
+@pytest.mark.parametrize("facts", [False, True])
+@pytest.mark.parametrize("gone", [True, False])
+def test_unused_notes_of_version_1_4_are_told_until_a_check(repo, cfg, facts, gone):
+    """The old file may be about another doc of the same name, so its notes are not shown, but their loss is told."""
+    old = FactFile.path(cfg.facts_dir, hashlib.sha256(b"sound/guide.md").hexdigest()[:8])
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps({"file": "sound/guide.md", "facts": {}, "outdated": {"seek_to": "was removed in abc1234"}}), encoding="utf-8")
+    if gone:
+        (repo / "player.cr").write_text((repo / "player.cr").read_text().replace("seek_to", "seek_at"))
+        _commit(repo, "rename seek")
+    cfg.facts = facts
+    question = "The limit of `Player#seek_to(time)` in sound"
+    told = r"outdated in sound/guide\.md: .*Run `memkernel docs check` once"
+    with pytest.warns(UserWarning, match=told):
+        assert "[outdated:" not in _index(repo, cfg).read(question).block
+    write_facts(_doc(repo), _llm(), cfg)
+    with pytest.warns(UserWarning, match=told):
+        _index(repo, cfg)
+    check_folders([str(repo)], cfg)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert ("[outdated: `seek_to`" in _index(repo, cfg).read(question).block) == gone
+        write_facts(_doc(repo), _llm(), cfg)
+        _index(repo, cfg)
+
+
+def test_notes_of_version_1_4_on_names_the_doc_dropped_are_not_told(repo, cfg):
+    old = FactFile.path(cfg.facts_dir, hashlib.sha256(b"sound/guide.md").hexdigest()[:8])
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps({"file": "sound/guide.md", "facts": {}, "outdated": {"rewind_all": "was removed"}}), encoding="utf-8")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _index(repo, cfg)
+    check_folders([str(repo)], cfg)
+    assert [p.name for p in old.parent.iterdir()] == [old.name]  # a check without a result writes no file
+
+
+def _cli(tmp_path: Path, cfg: DocsConfig, *args: str) -> int:
+    conf = tmp_path / "c.json"
+    conf.write_text(json.dumps({"docs": {"facts_dir": cfg.facts_dir}}))
+    return cli.main(["docs", *args, "--config", str(conf)])
+
+
+@pytest.mark.parametrize("intro, asked", [("# Player app", 0), ("Nothing to know here.", 1), ("```\n# Player app\n```", 1)])
+def test_a_section_without_facts_is_finished(repo, cfg, tmp_path, monkeypatch, capsys, intro, asked):
+    (repo / "guide.md").write_text(DOC.replace("---\n## Seeking", f"---\n{intro}\n\n## Seeking"))
+    ok = _llm()
+    llm = MockLLMBackend(handler=lambda m, k: "NONE" if 'section "introduction"' in m[-1]["content"] else ok.chat(m).content)
+    monkeypatch.setattr(cli, "build_llm_client", lambda _: llm)
+    assert _cli(tmp_path, cfg, "facts", str(repo)) == 0 and len(llm.calls) == 2 + asked
+    assert _cli(tmp_path, cfg, "check", str(repo)) == 0, capsys.readouterr().out
+    assert _cli(tmp_path, cfg, "facts", str(repo)) == 0 and len(llm.calls) == 2 + asked
+
+
+def test_names_of_a_section_without_facts_are_missing(repo, cfg):
+    ok = _llm()
+    llm = MockLLMBackend(handler=lambda m, k: "NONE" if 'section "Volume"' in m[-1]["content"] else ok.chat(m).content)
+    write_facts(_doc(repo), llm, cfg)
+    cov = coverage(_doc(repo), FactFile.load(cfg.facts_dir, _doc(repo).id))
+    assert not cov.unwritten and cov.missing == ["Player#volume", "100"]
+    assert "Player#volume" in _index(repo, cfg).read("Player: Volume").block  # answers use its text
+
+
+@pytest.mark.parametrize("first", ["empty", "unknown code", "gap replies cut off"])
+def test_a_section_without_usable_facts_is_asked_again(repo, cfg, tmp_path, monkeypatch, capsys, first):
+    def bad(msgs, kw):
+        if first == "gap replies cut off":
+            gap = "not covered yet" in msgs[-1]["content"]
+            return LLMResponse(content="- The player makes some noise.", model="m", finish_reason="length" if gap else "stop")
+        return "" if first == "empty" else "- `Player#rewind_all` goes back to the start."
+    llm = MockLLMBackend(handler=bad)
+    monkeypatch.setattr(cli, "build_llm_client", lambda _: llm)
+    if first == "gap replies cut off":
+        with pytest.raises(RuntimeError, match="cut off; split them: Seeking, Volume"):
+            _cli(tmp_path, cfg, "facts", str(repo))
+    else:
+        assert _cli(tmp_path, cfg, "facts", str(repo)) == 0
+    assert _cli(tmp_path, cfg, "check", str(repo)) == 1
+    llm = _llm()
+    assert _cli(tmp_path, cfg, "facts", str(repo)) == 0 and len(llm.calls) == 2
+    # Without facts there is nothing to add to, so the whole section is asked for.
+    assert all(("not covered yet" in c["messages"][-1]["content"]) == (first == "gap replies cut off") for c in llm.calls)
+    assert _cli(tmp_path, cfg, "check", str(repo)) == 0, capsys.readouterr().out
+    assert _cli(tmp_path, cfg, "facts", str(repo)) == 0 and len(llm.calls) == 2
+
+
+def test_a_section_whose_names_others_cover_is_finished(repo, cfg):
+    (repo / "guide.md").write_text(DOC + "\n## See also\nMore on `Player#volume` above.\n")
+    ok = _llm()
+    llm = MockLLMBackend(handler=lambda m, k: "NONE" if 'section "See also"' in m[-1]["content"] else ok.chat(m).content)
+    assert write_facts(_doc(repo), llm, cfg).n_sections == 3
+    n_calls = len(llm.calls)
+    assert write_facts(_doc(repo), llm, cfg).n_sections == 0 and len(llm.calls) == n_calls
+
+
+def test_a_name_that_many_sections_miss_counts_once(repo):
+    text = "---\ntitle: T\ndescription: D.\n---\n" + "".join(f"## Part {i}\nCall `fetch_rows`.\n" for i in range(10))
+    (repo / "guide.md").write_text(text)
+    doc = _doc(repo)
+    cov = coverage(doc, FactFile({k: ["Something about rows."] for k in doc.fact_sections()}))
+    assert (cov.share, cov.n_literals, cov.missing) == (0.0, 1, ["fetch_rows"])
+
+
+@pytest.mark.parametrize("problem", ["cut off", "no answer"])
+def test_finished_sections_are_kept_when_another_one_fails(repo, cfg, problem):
+    (repo / "guide.md").write_text(DOC.replace("## Volume", "## Bad\nThis one is long.\n\n## Volume"))
+    ok = _llm()
+
+    class Flaky:
+        asked: list[str] = []
+
+        def chat(self, msgs, **k):
+            text = msgs[-1]["content"]
+            self.asked.append(text.split('section "')[1].split('"')[0])
+            if 'section "Bad"' not in text:
+                return ok.chat(msgs, **k)
+            if problem == "no answer":
+                raise RuntimeError("no answer")
+            return LLMResponse(content="- half a fact about", model="m", finish_reason="length")
+    llm = Flaky()
+    with pytest.raises(RuntimeError, match="Bad" if problem == "cut off" else "no answer"):
+        write_facts(_doc(repo), llm, cfg)
+    first = ["Seeking", "Bad", "Volume"] if problem == "cut off" else ["Seeking", "Bad"]
+    assert llm.asked == first
+    llm.asked.clear()
+    with pytest.raises(RuntimeError):
+        write_facts(_doc(repo), llm, cfg)
+    assert "Seeking" not in llm.asked and "Bad" in llm.asked
+
+
+def test_gaps_are_filled_after_a_failure(repo, cfg):
+    """A section that was written before the failure is still asked for the names it leaves out."""
+    ok = _llm(complete=False)
+
+    class Flaky:
+        def chat(self, msgs, **k):
+            if 'section "Volume"' in msgs[-1]["content"]:
+                raise RuntimeError("no answer")
+            return ok.chat(msgs, **k)
+    with pytest.raises(RuntimeError, match="no answer"):
+        write_facts(_doc(repo), Flaky(), cfg)
+    assert write_facts(_doc(repo), ok, cfg).n_sections == 2
+    known = FactFile.load(cfg.facts_dir, _doc(repo).id)
+    assert coverage(_doc(repo), known).share == 1.0 and not known.unfinished
+
+
+@pytest.mark.parametrize("committed, edit", [(False, False), (False, True), (True, False)])
+def test_moving_a_doc_does_not_hide_a_removed_name(repo, committed, edit):
+    (repo / "player.cr").write_text((repo / "player.cr").read_text().replace("seek_to", "seek_at"))
+    _commit(repo, "rename seek")
+    (repo / "docs").mkdir()
+    _git(repo, "mv", "guide.md", "docs/player.md")
+    if edit:
+        (repo / "docs" / "player.md").write_text(DOC + "\nMore to come.\n")
+    if committed:
+        _commit(repo, "move the doc")
+    (o,) = SourceCheck(repo).check(repo / "docs" / "player.md").outdated
+    assert o.name == "seek_to" and "rename seek" in o.why
+
+
+@pytest.mark.parametrize("target, found", [
+    ("history.cr", True), ("newsfeed.cr", True), ("license_check.cr", True), ("other.cr", True),
+    ("CHANGELOG", False), ("history.json", False),
+])
+def test_code_may_live_in_files_named_like_a_changelog(repo, target, found):
+    code = (repo / "player.cr").read_text()
+    (repo / "player.cr").write_text(code.replace("seek_to", "seek_at"))
+    (repo / target).write_text("def seek_to(time)\nend\n")
+    assert (not SourceCheck(repo).check(repo / "guide.md").outdated) is found
+    _commit(repo, "move seek")
+    assert (not SourceCheck(repo).check(repo / "guide.md").outdated) is found
+
+
+def test_names_in_a_very_large_source_file_are_found(repo):
+    path = repo / "player.cr"
+    path.write_text(path.read_text() + "# " + "x " * 1_050_000 + "\n")
+    state = SourceCheck(repo).check(repo / "guide.md")
+    assert not state.outdated and not state.maybe
+
+
+def test_facts_tell_which_files_are_left_out(repo, cfg, tmp_path, monkeypatch, capsys):
+    (repo / "plain.md").write_text("# No frontmatter\n")
+    monkeypatch.setattr(cli, "build_llm_client", lambda _: _llm())
+    assert _cli(tmp_path, cfg, "facts", str(repo)) == 0
+    assert "1 files are not used for answers: sound/plain.md: no title" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("line, want", [

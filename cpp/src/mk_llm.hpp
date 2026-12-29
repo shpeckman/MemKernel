@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -14,9 +15,43 @@
 namespace mk {
 
 constexpr const char * kOpenCodeGoBase = "https://opencode.ai/inference/go";
+constexpr double kMaxRetryAfterS = 60.0;  // longest wait that a server can ask for
 
 class BillingViolationError : public std::runtime_error { using std::runtime_error::runtime_error; };
 class LLMRequestError : public std::runtime_error { using std::runtime_error::runtime_error; };
+class RequestCancelledError : public LLMRequestError { using LLMRequestError::LLMRequestError; };
+
+// Stops requests from another thread: cancel() ends their waits at once and a running transfer within about a second
+// (on Windows when the next part of the reply arrives or the time limit passes).
+class CancelToken {
+public:
+    // `poll`, when given, is asked on the requesting thread at least about once per second. True cancels like cancel(),
+    // and an exception ends the request and reaches its caller.
+    explicit CancelToken(std::function<bool()> poll = nullptr) : poll_(std::move(poll)) {}
+
+    void cancel();
+    bool cancelled();
+    // Waits for the given time and returns true, or returns false as soon as the token is cancelled.
+    bool wait_for(double seconds);
+
+private:
+    std::function<bool()> poll_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool cancelled_ = false;
+};
+
+// Applies a token to all requests that the current thread makes while the scope exists. The innermost scope counts.
+class CancelScope {
+public:
+    explicit CancelScope(CancelToken & token);
+    ~CancelScope();
+    CancelScope(const CancelScope &) = delete;
+    CancelScope & operator=(const CancelScope &) = delete;
+
+private:
+    CancelToken * outer_;
+};
 
 struct LLMConfig {
     std::string provider = "openai_compatible";
@@ -29,7 +64,7 @@ struct LLMConfig {
     std::string json_schema_mode = "strict";  // strict | json_object | prompt
     std::map<std::string, std::string> extra_headers;
     std::string user_agent = "memkernel/1.0";
-    double timeout_s = 90.0;
+    double timeout_s = 90.0;       // limit for a whole reply, and for the silence within a streamed one
     int32_t max_retries = 4;
     double min_interval_s = 0.02;
     bool use_cache = false;
@@ -84,8 +119,10 @@ struct GoBillingInfo {
 };
 GoBillingInfo verify_go_billing(const nlohmann::json & usage);
 
-// Exact Python-compatible SHA-256 cache key over canonical sorted compact JSON payload.
+// Returns the exact Python-compatible SHA-256 cache key over canonical sorted compact JSON payload.
 std::string llm_cache_key(const nlohmann::json & payload);
+
+struct ReplyReader;
 
 class LLMClient {
 public:
@@ -125,20 +162,32 @@ public:
     nlohmann::json stats_json() const;
 
 private:
+    // Describes how a call differs from a plain chat().
+    struct CallMode {
+        bool stream = false;
+        const nlohmann::json * schema = nullptr;  // a reply without a JSON object of this shape must not be cached
+        const StreamDeltaFn * on_delta = nullptr;
+    };
+
+    LLMResponse run(const nlohmann::json & messages, const ChatRequestOptions & opts, const CallMode & mode);
+    // Returns the key of the configuration or of the environment, which may be empty, or nothing if neither names one.
+    std::optional<std::string> configured_api_key() const;
     std::string resolve_api_key() const;
     std::string cache_file_path(const std::string & model, const std::string & key) const;
-    nlohmann::json build_payload(const nlohmann::json & messages, const ChatRequestOptions & opts, bool stream) const;
+    void write_cache(const std::string & file, const LLMResponse & resp);
+    nlohmann::json build_payload(const nlohmann::json & messages, const ChatRequestOptions & opts) const;
     std::vector<std::string> build_headers(const std::string & session_id) const;
-    nlohmann::json http_json(const std::string & url, const nlohmann::json * payload, const std::string & session_id);
-    LLMResponse http_stream(
+    void request(
         const std::string & url,
-        const nlohmann::json & payload,
+        const nlohmann::json * payload,
         const std::string & session_id,
-        const std::string & req_model,
-        const StreamDeltaFn & on_delta
+        ReplyReader & reader
     );
+    double reserve_slot();
+    void record(const LLMResponse & resp, const std::string & session_id, const std::string & tag);
     void record_audit(const LLMResponse & resp, const std::string & session_id, const std::string & tag) const;
-    void record_live_stats(const LLMResponse & resp);
+    // Returns how a usage object breaks the billing rule, or nothing. After one that names a charge no request is sent.
+    std::string find_billing_violation(const nlohmann::json & usage);
 
     LLMConfig cfg_;
     std::string base_url_;
@@ -147,10 +196,12 @@ private:
 
     mutable std::mutex mu_;
     mutable std::mutex audit_mu_;
-    double last_req_monotonic_ = 0.0;
+    double next_slot_s_ = 0.0;       // earliest start of the next request
+    std::string billing_violation_;  // the first one that names a charge; no request is sent after it
 
     int64_t n_live_calls_ = 0;
     int64_t n_cache_hits_ = 0;
+    int64_t n_cache_write_errors_ = 0;
     int64_t total_prompt_tokens_ = 0;
     int64_t total_completion_tokens_ = 0;
     int64_t total_reasoning_tokens_ = 0;

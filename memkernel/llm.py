@@ -16,6 +16,7 @@ from . import _native as _N
 from .config import LLMConfig
 
 OPENCODE_GO_BASE = "https://opencode.ai/inference/go"
+OTHER_PROVIDER_KEYS = (LLMConfig.api_key_env, "DEEPSEEK_API_KEY")  # the key variables that presets name for other servers
 
 BillingViolationError = _N.BillingViolationError
 LLMRequestError = _N.LLMRequestError
@@ -269,6 +270,7 @@ class OpenCodeGoClient(OpenAICompatibleClient):
         chat_url: str = f"{OPENCODE_GO_BASE}/openai/v1/chat/completions",
         usage_url: str = f"{OPENCODE_GO_BASE}/v1/usage",
         api_key: Optional[str] = None,
+        api_key_env: str = "OPENCODE_API_KEY",
         reasoning_effort: Optional[str] = "none",
         **kwargs,
     ):
@@ -276,7 +278,7 @@ class OpenCodeGoClient(OpenAICompatibleClient):
             base_url=chat_url,
             model=model,
             api_key=api_key,
-            api_key_env="OPENCODE_API_KEY",
+            api_key_env=api_key_env,
             reasoning_effort=reasoning_effort,
             usage_url=usage_url,
             enforce_go_billing=True,
@@ -393,11 +395,14 @@ def build_llm_client(cfg: LLMConfig, *, mock_handler: Optional[Callable] = None)
     if prov == "mock":
         return MockLLMBackend(handler=mock_handler, model=cfg.model or "mock-llm")
     if prov == "opencode_go" or cfg.enforce_go_billing:
+        # A config that was switched to OpenCode may still name the key of its old provider, which must not be sent there.
+        own_key = {} if cfg.api_key_env in OTHER_PROVIDER_KEYS else {"api_key_env": cfg.api_key_env}
         return OpenCodeGoClient(
             model=cfg.model,
             chat_url=cfg.base_url if cfg.base_url.endswith("/chat/completions") else f"{cfg.base_url.rstrip('/')}/chat/completions",
             usage_url=cfg.usage_url or f"{OPENCODE_GO_BASE}/v1/usage",
             api_key=cfg.api_key,
+            **own_key,
             reasoning_effort=cfg.reasoning_effort,
             json_schema_mode=cfg.json_schema_mode,
             extra_headers=cfg.extra_headers,

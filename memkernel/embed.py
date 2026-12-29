@@ -3,20 +3,26 @@
 Supported backends:
 1. llama_cpp: Native C++ llama.cpp Qwen3-Embedding-0.6B (128-dim Matryoshka int8) +
    Qwen3-Reranker-0.6B (shared-prefix KV cache, 2-row yes/no head, GPU CUDA & CPU AVX2).
-2. openai_api: Any OpenAI-compatible `/v1/embeddings` API (cloud or llama.cpp/vLLM, zero local GPU).
+2. openai_api: Any OpenAI-compatible `/v1/embeddings` API (cloud or llama.cpp/vLLM, zero local GPU). Without a
+   reranker the embeddings decide the order, and no fact is left out for being unrelated to the question.
 3. cpu_hash:   Deterministic pure-CPU CharTokenizer + HashEmbedder + LexReranker (CI / offline / tests).
 """
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
+import string
 import threading
 import time
+import urllib.error
 import urllib.request
 import warnings
+import weakref
+import zipfile
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
@@ -96,17 +102,73 @@ def available_gguf(spec: str) -> str:
 
 
 # ---------------------------------------------------------------- Pure-CPU deterministic stack
+_PRINTABLE = "".join(map(chr, range(32, 127)))
+_WORD = string.digits + string.ascii_letters
+# Token numbers of PackedTokenizer above the code points: (first number, characters in a token, alphabet).
+_TOKEN_GROUPS = (
+    (0x110000 + 95 ** 2 + 95 ** 3, 4, _WORD),
+    (0x110000 + 95 ** 2, 3, _PRINTABLE),
+    (0x110000, 2, _PRINTABLE),
+)
+_TOKEN_DIGITS = tuple((first, size, {c: i for i, c in enumerate(chars)}) for first, size, chars in _TOKEN_GROUPS)
+
+
+def _token_text(token: int) -> str:
+    """Return the text of a token of CharTokenizer or PackedTokenizer."""
+    for first, size, alphabet in _TOKEN_GROUPS:
+        if token >= first:
+            number, chars = token - first, []
+            for _ in range(size):
+                number, digit = divmod(number, len(alphabet))
+                chars.append(alphabet[digit])
+            return "".join(reversed(chars))
+    return chr(token)
+
+
 class CharTokenizer:
-    """Zero-dependency Unicode code-point tokenizer (for CPU tests & lightweight mode)."""
+    """Zero-dependency Unicode code-point tokenizer (for CPU tests & lightweight mode).
+
+    It also decodes the tokens of PackedTokenizer, so each of the two can read stores written with the other.
+    """
 
     def encode(self, text: str) -> list[int]:
         return [ord(c) for c in (text or "")]
 
     def decode(self, ids: Sequence[int]) -> str:
-        return "".join(chr(int(i)) for i in ids)
+        return "".join(_token_text(int(i)) for i in ids)
 
     def count_tokens(self, text: str) -> int:
         return len(text or "")
+
+
+class PackedTokenizer:
+    """Zero-dependency tokenizer with up to four ASCII characters in a token, about as many as in one of a model.
+
+    Numbers below 0x110000 are single code points as in CharTokenizer.
+    """
+
+    def encode(self, text: str) -> list[int]:
+        text, ids, i = text or "", [], 0
+        while i < len(text):
+            for first, size, digits in _TOKEN_DIGITS:
+                values = [digits.get(c) for c in text[i:i + size]]
+                if len(values) == size and None not in values:
+                    number = 0
+                    for v in values:
+                        number = number * len(digits) + v
+                    ids.append(first + number)
+                    i += size
+                    break
+            else:
+                ids.append(ord(text[i]))
+                i += 1
+        return ids
+
+    def decode(self, ids: Sequence[int]) -> str:
+        return "".join(_token_text(int(i)) for i in ids)
+
+    def count_tokens(self, text: str) -> int:
+        return len(self.encode(text))
 
 
 class HashEmbedder:
@@ -195,6 +257,22 @@ class LexReranker:
 
 
 # ---------------------------------------------------------------- OpenAI-compatible Embeddings API
+RETRY_STATUS = (429, 500, 502, 503, 504)
+RETRY_ATTEMPTS = 5
+RETRY_WAIT_S = 0.5  # before the second attempt, doubled before each later one
+
+
+def _server_message(reply: Any) -> str:
+    """Return what a reply says about an error, or the start of the reply."""
+    if isinstance(reply, bytes):
+        try:
+            reply = json.loads(reply)
+        except ValueError:
+            reply = reply.decode("utf-8", errors="replace")
+    error = reply.get("error", reply) if isinstance(reply, dict) else reply
+    return C.clean_text(str(error.get("message", error) if isinstance(error, dict) else error))[:300]
+
+
 class OpenAIEmbeddingClient:
     """Zero-GPU OpenAI-compatible `/v1/embeddings` client (cloud API, llama.cpp, or vLLM)."""
 
@@ -226,49 +304,82 @@ class OpenAIEmbeddingClient:
 
     def _get_key(self) -> str:
         if self._explicit_key:
-            return self._explicit_key
+            return self._explicit_key.strip()
         C.load_dotenv()
         return os.environ.get(self.api_key_env, "").strip()
 
+    def _error(self, what: str, key: str) -> RuntimeError:
+        text = f"embeddings request to {self.url} failed: {what}"
+        return RuntimeError(text.replace(key, "***") if key else text)
+
     def _request(self, texts: list[str]) -> np.ndarray:
+        """Return one vector for each text, in the order of the texts. No attempt starts after `timeout_s`."""
         headers = {"Content-Type": "application/json", "User-Agent": "memkernel/0.1"}
         key = self._get_key()
         if key:
             headers["Authorization"] = f"Bearer {key}"
-        payload = {"model": self.model, "input": texts}
-        req = urllib.request.Request(
-            self.url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
-        self.n_requests += 1
-        data = sorted(raw.get("data") or [], key=lambda d: int(d.get("index", 0)))
-        mat = np.asarray([d["embedding"] for d in data], dtype=np.float32)
-        return mat
+        body = json.dumps({"model": self.model, "input": texts}, ensure_ascii=False).encode("utf-8")
+        deadline = time.monotonic() + self.timeout_s
+        attempt = 0
+        while True:
+            attempt += 1
+            wait = RETRY_WAIT_S * 2 ** (attempt - 1)
+            req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=max(0.01, deadline - time.monotonic())) as resp:
+                    reply = json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    try:
+                        what = f"HTTP {e.code}: {_server_message(e.read())}"
+                    except OSError:
+                        what = f"HTTP {e.code}"
+                if e.code not in RETRY_STATUS:
+                    raise self._error(what, key) from None
+                after = (e.headers.get("Retry-After") or "").strip()
+                wait = max(wait, int(after)) if after.isdecimal() else wait
+            except (OSError, http.client.HTTPException, ValueError) as e:  # no connection, cut off, not JSON
+                what = f"{type(e).__name__}: {e}"
+            else:
+                self.n_requests += 1
+                return self._vectors(reply, len(texts), key)
+            if attempt == RETRY_ATTEMPTS or time.monotonic() + wait >= deadline:
+                raise self._error(what, key)
+            time.sleep(wait)
+
+    def _vectors(self, reply: Any, n_texts: int, key: str) -> np.ndarray:
+        """Return the vectors of a reply in the order of the texts, or raise if it does not hold one for each text."""
+        data = reply.get("data") if isinstance(reply, dict) else None
+        if not isinstance(data, list):
+            raise self._error(f"the reply holds no vectors: {_server_message(reply)}", key)
+        if len(data) != n_texts:
+            raise self._error(f"the reply holds {len(data)} vectors for {n_texts} texts", key)
+        try:
+            index = [int(d.get("index") or 0) for d in data]
+            vecs = np.asarray([d["embedding"] for d in data], dtype=np.float32)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            vecs = np.zeros(0)
+        if vecs.ndim != 2 or not vecs.size or not np.isfinite(vecs).all():
+            raise self._error("the vectors in the reply are missing, of different lengths or not numbers", key)
+        if len(set(index)) == 1:  # the server does not number its vectors
+            return vecs
+        if sorted(index) != list(range(n_texts)):
+            raise self._error(f"the indexes in the reply do not match the {n_texts} texts", key)
+        return vecs[np.argsort(index)]
 
     def _get(self, kind: str, texts: list[str]) -> np.ndarray:
         if not texts:
             return np.zeros((0, self.dim), dtype=np.float32)
         keys = [hashlib.sha1(f"{self.model}\x00{kind}\x00{t}".encode("utf-8")).hexdigest() for t in texts]
-        miss = [i for i, k in enumerate(keys) if (not self.use_cache) or (k not in self._cache)]
+        found = {k: self._cache[k] for k in keys if k in self._cache}
+        self.n_hit += sum(k in found for k in keys)
+        miss = {k: t for k, t in zip(keys, texts) if k not in found}
         if miss:
-            uniq: dict[str, str] = {}
-            for i in miss:
-                uniq.setdefault(keys[i], texts[i])
-            vecs = self._request(list(uniq.values()))
-            for k, v in zip(uniq.keys(), vecs):
-                if self.use_cache:
-                    self._cache[k] = v
-                else:
-                    self._cache = {}
-            if not self.use_cache:
-                key_to_v = dict(zip(uniq.keys(), vecs))
-                return np.stack([key_to_v[k] for k in keys]).astype(np.float32)
-        self.n_hit += len(texts) - len(miss)
-        return np.stack([self._cache[k] for k in keys]).astype(np.float32)
+            new = dict(zip(miss, self._request(list(miss.values()))))
+            found.update(new)
+            if self.use_cache:
+                self._cache.update(new)
+        return np.stack([found[k] for k in keys]).astype(np.float32)
 
     def embed_docs(self, texts: Sequence[str], dim: int = C.EMBED_DIM) -> np.ndarray:
         mat = self._get("d", list(texts))
@@ -295,6 +406,97 @@ class OpenAIEmbeddingClient:
 
 
 # ---------------------------------------------------------------- Native llama.cpp C++ stack
+class _SavedCache:
+    """Computed values by key, shared by threads, and through one file by all users of a folder.
+
+    `entries` may be read without a lock. Without a path nothing is saved. New entries are saved after every
+    `save_every`, by `save`, and when `owner` is no longer used or the program ends.
+    """
+
+    def __init__(self, owner: object, path: Optional[Path], read: Callable[[Path], dict[str, Any]],
+                 write: Callable[[Path, dict[str, Any]], None], save_every: int):
+        self.entries: dict[str, Any] = {}
+        self._path = path.absolute() if path is not None else None  # the current folder may be another one at the end
+        self._read, self._write, self._save_every = read, write, save_every
+        self._lock = threading.Lock()
+        self._n_new = 0
+        self._next_save = save_every
+        self._stamp: Optional[tuple[int, int]] = None  # of the file whose entries are all known
+        if path is not None:
+            self._load()
+            weakref.finalize(owner, self.save)
+
+    def _load(self) -> None:
+        try:
+            found = self._read(self._path)
+        except FileNotFoundError:
+            return
+        except (OSError, EOFError, KeyError, TypeError, ValueError, zipfile.BadZipFile) as e:
+            warnings.warn(f"ignoring the cache file {self._path}, it cannot be read: {e}", stacklevel=2)
+            return
+        for k, v in found.items():
+            self.entries.setdefault(k, v)
+
+    def add(self, new: dict[str, Any]) -> None:
+        with self._lock:
+            self.entries.update(new)
+            self._n_new += len(new)
+            due = self._path is not None and self._n_new >= self._next_save
+        if due:
+            self.save()
+
+    def save(self) -> None:
+        """Write all entries to the file, and take over those that another user of the folder has saved there."""
+        with self._lock:
+            if self._path is None or not self._n_new:
+                return
+            tmp = self._path.with_name(f"{self._path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                if self._path.exists() and self._stamp_of(self._path) != self._stamp:
+                    self._load()
+                try:
+                    self._write(tmp, self.entries)
+                    stamp = self._stamp_of(tmp)
+                    tmp.replace(self._path)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            except OSError as e:
+                self._next_save = self._n_new + self._save_every  # not again with every new entry
+                warnings.warn(f"cannot save the cache file {self._path}: {e}", stacklevel=2)
+            else:
+                self._stamp, self._n_new, self._next_save = stamp, 0, self._save_every
+
+    @staticmethod
+    def _stamp_of(path: Path) -> tuple[int, int]:
+        st = path.stat()
+        return st.st_mtime_ns, st.st_size
+
+
+def _read_vectors(path: Path) -> dict[str, np.ndarray]:
+    if path.exists():
+        with np.load(path) as saved:
+            keys, vecs = saved["keys"].astype(str).tolist(), saved["vecs"]
+    else:  # up to v1.4 the keys were in a file of their own
+        keys, vecs = C.read_json(path.with_name("keys.json"), []), np.load(path.with_name("vecs.npy"))
+    if vecs.ndim != 2 or len(keys) != len(vecs):
+        raise ValueError("keys and vectors do not match")
+    return dict(zip(keys, vecs))
+
+
+def _write_vectors(path: Path, entries: dict[str, np.ndarray]) -> None:
+    with open(path, "wb") as f:
+        np.savez(f, keys=np.array(list(entries), dtype="S"), vecs=np.stack(list(entries.values())).astype(np.float16))
+
+
+def _read_scores(path: Path) -> dict[str, float]:
+    return {k: float(v) for k, v in dict(json.loads(path.read_text(encoding="utf-8"))).items()}
+
+
+def _write_scores(path: Path, entries: dict[str, float]) -> None:
+    path.write_text(json.dumps(entries), encoding="utf-8")
+
+
 class LlamaCppTokenizer:
     """Tokenizer backed directly by the loaded llama.cpp embedder GGUF vocab (zero HF dependency)."""
 
@@ -346,41 +548,17 @@ class LlamaCppEmbedder:
         self.use_cache = bool(use_cache)
         self._native = None
         self._resolved_path: Optional[Path] = None
-        self._keys: dict[str, int] = {}
-        self._vecs: list[np.ndarray] = []
-        self._dirty = 0
+        self._cache = _SavedCache(self, self.cache_dir / "vecs.npz" if self.use_cache else None,
+                                  _read_vectors, _write_vectors, save_every=2000)
         self.n_forward = 0
         self.n_hit = 0
         self.forward_ms = 0.0
         self.load_ms = 0.0
-        if self.use_cache:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            self._load_cache()
         if not lazy:
             self.load()
 
-    def _load_cache(self) -> None:
-        kp, vp = self.cache_dir / "keys.json", self.cache_dir / "vecs.npy"
-        if kp.exists() and vp.exists():
-            keys = json.loads(kp.read_text(encoding="utf-8"))
-            vecs = np.load(vp)
-            if len(keys) == len(vecs):
-                self._keys = {k: i for i, k in enumerate(keys)}
-                self._vecs = [v for v in vecs]
-
     def flush(self) -> None:
-        if not self._dirty or not self.use_cache:
-            return
-        keys = [None] * len(self._keys)
-        for k, i in self._keys.items():
-            keys[i] = k
-        tmp_v = self.cache_dir / "vecs.tmp.npy"
-        np.save(tmp_v, np.stack(self._vecs).astype(np.float16))
-        tmp_v.replace(self.cache_dir / "vecs.npy")
-        tmp_k = self.cache_dir / "keys.tmp.json"
-        tmp_k.write_text(json.dumps(keys), encoding="utf-8")
-        tmp_k.replace(self.cache_dir / "keys.json")
-        self._dirty = 0
+        self._cache.save()
 
     @staticmethod
     def _key(kind: str, text: str) -> str:
@@ -404,8 +582,10 @@ class LlamaCppEmbedder:
         cfg.n_threads_batch = self.n_threads
         cfg.flash_attn = self.flash_attn
         with self.gpu_lock:
+            if self._native is not None:  # another thread was faster
+                return 0.0
             self._native = mk_native.LlamaEmbedder(cfg)
-        self.load_ms = round(float(self._native.load_ms), 1)
+            self.load_ms = round(float(self._native.load_ms), 1)
         return self.load_ms
 
     def _forward(self, texts: list[str], *, is_query: bool) -> np.ndarray:
@@ -421,20 +601,13 @@ class LlamaCppEmbedder:
         if not self.use_cache:
             return self._forward(texts, is_query=(kind == "q"))
         keys = [self._key(kind, t) for t in texts]
-        miss = [i for i, k in enumerate(keys) if k not in self._keys]
+        entries = self._cache.entries
+        miss = {k: t for k, t in zip(keys, texts) if k not in entries}
+        self.n_hit += sum(k not in miss for k in keys)
         if miss:
-            uniq: dict[str, str] = {}
-            for i in miss:
-                uniq.setdefault(keys[i], texts[i])
-            vecs = self._forward(list(uniq.values()), is_query=(kind == "q"))
-            for k, v in zip(uniq.keys(), vecs):
-                self._keys[k] = len(self._vecs)
-                self._vecs.append(v.astype(np.float16))
-            self._dirty += len(uniq)
-            if self._dirty >= 2000:
-                self.flush()
-        self.n_hit += len(texts) - len(miss)
-        return np.stack([self._vecs[self._keys[k]] for k in keys]).astype(np.float32)
+            vecs = self._forward(list(miss.values()), is_query=(kind == "q"))
+            self._cache.add({k: v.astype(np.float16) for k, v in zip(miss, vecs)})
+        return np.stack([entries[k] for k in keys]).astype(np.float32)
 
     def full_docs(self, texts: Sequence[str]) -> np.ndarray:
         texts = list(texts)
@@ -505,19 +678,14 @@ class LlamaCppReranker:
         self.instruction = instruction
         self._native = None
         self._resolved_path: Optional[Path] = None
-        self._cache: dict[str, float] = {}
-        self._dirty = 0
+        self._cache = _SavedCache(self, self.cache_dir / "scores.json" if self.use_cache else None,
+                                  _read_scores, _write_scores, save_every=500)
         self.n_calls = 0
         self.n_pairs = 0
         self.n_hit = 0
         self.forward_ms = 0.0
         self.load_ms = 0.0
         self.last_ms = 0.0
-        if self.use_cache:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            p = self.cache_dir / "scores.json"
-            if p.exists():
-                self._cache = json.loads(p.read_text(encoding="utf-8"))
         if not lazy:
             self.load()
 
@@ -541,8 +709,10 @@ class LlamaCppReranker:
         cfg.n_threads_batch = self.n_threads
         cfg.flash_attn = self.flash_attn
         with self.gpu_lock:
+            if self._native is not None:  # another thread was faster
+                return 0.0
             self._native = mk_native.LlamaReranker(cfg)
-        self.load_ms = round(float(self._native.load_ms), 1)
+            self.load_ms = round(float(self._native.load_ms), 1)
         return self.load_ms
 
     @staticmethod
@@ -550,12 +720,7 @@ class LlamaCppReranker:
         return hashlib.sha1(f"{instruction}\x00{query}\x00{doc}".encode("utf-8")).hexdigest()
 
     def flush(self) -> None:
-        if not self._dirty or not self.use_cache:
-            return
-        tmp = self.cache_dir / "scores.tmp.json"
-        tmp.write_text(json.dumps(self._cache), encoding="utf-8")
-        tmp.replace(self.cache_dir / "scores.json")
-        self._dirty = 0
+        self._cache.save()
 
     def score(
         self,
@@ -572,7 +737,7 @@ class LlamaCppReranker:
         self.n_calls += 1
         self.n_pairs += len(docs)
         keys = [self._ckey(ins, query, d) for d in docs] if cache_on else []
-        scores: list[Optional[float]] = [self._cache.get(k) for k in keys] if cache_on else [None] * len(docs)
+        scores: list[Optional[float]] = [self._cache.entries.get(k) for k in keys] if cache_on else [None] * len(docs)
         miss = [i for i, s in enumerate(scores) if s is None]
         self.n_hit += len(docs) - len(miss)
         if miss:
@@ -586,11 +751,8 @@ class LlamaCppReranker:
             self.last_ms = ms
             for i, s in zip(miss, got):
                 scores[i] = float(s)
-                if cache_on:
-                    self._cache[keys[i]] = float(s)
-                    self._dirty += 1
-            if cache_on and self._dirty >= 500:
-                self.flush()
+            if cache_on:
+                self._cache.add({keys[i]: scores[i] for i in miss})
         else:
             self.last_ms = 0.0
         return [float(s) for s in scores]
@@ -629,9 +791,11 @@ def build_retrieval_stack(cfg: RetrievalConfig, *, gpu_lock=None, lazy: bool = T
     backend = (cfg.backend or "llama_cpp").lower()
     lock = gpu_lock if gpu_lock is not None else threading.RLock()
     cache_root = Path(cfg.cache_dir)
+    # LexReranker knows only spelling, so it would undo the order that real embeddings give.
+    rerank = backend != "openai_api" if cfg.rerank_enabled is None else cfg.rerank_enabled
 
     if backend == "cpu_hash":
-        return CharTokenizer(), HashEmbedder(), (LexReranker() if cfg.rerank_enabled else None)
+        return CharTokenizer(), HashEmbedder(), (LexReranker() if rerank else None)
 
     if backend == "openai_api":
         if not cfg.embed_api_base_url:
@@ -645,8 +809,7 @@ def build_retrieval_stack(cfg: RetrievalConfig, *, gpu_lock=None, lazy: bool = T
             cache_dir=cache_root / "emb_api",
             use_cache=cfg.use_cache,
         )
-        rr = LexReranker() if cfg.rerank_enabled else None
-        return CharTokenizer(), emb, rr
+        return PackedTokenizer(), emb, (LexReranker() if rerank else None)
 
     if backend == "llama_cpp":
         emb = LlamaCppEmbedder(
@@ -674,7 +837,7 @@ def build_retrieval_stack(cfg: RetrievalConfig, *, gpu_lock=None, lazy: bool = T
                 lazy=lazy,
                 use_cache=cfg.use_cache,
             )
-            if cfg.rerank_enabled
+            if rerank
             else None
         )
         return tok, emb, rr

@@ -1,6 +1,7 @@
 """Native C++ HTTP/SSE LLM client (WinHTTP on Windows, libcurl on Linux), cache key compat, Go billing guard, audit JSONL, & async queue."""
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -83,10 +84,11 @@ def test_cpp_libcurl_http_cache_audit_and_sse_streaming(tmp_path: Path):
         assert not r1.from_cache
         assert len(received) == 1
 
-        # Verify exact cache key matches Python SHA-256 key & 2nd call hits disk cache with 0 HTTP!
+        # The file name covers the server and the Python-compatible payload key; the 2nd call hits it with 0 HTTP!
         payload = {"model": "test-model", "messages": msgs, "max_tokens": 64, "temperature": 0.0}
         py_key = OpenAICompatibleClient._cache_key(payload)
-        assert (cache_dir / "test-model" / py_key[:2] / f"{py_key}.json").exists()
+        name = hashlib.sha256(f"{client.chat_url}\n{py_key}".encode("utf-8")).hexdigest()
+        assert (cache_dir / "test-model" / name[:2] / f"{name}.json").exists()
 
         r2 = client.chat(msgs, max_tokens=64, temperature=0.0, tag="cache_test")
         assert r2.from_cache and r2.content == r1.content

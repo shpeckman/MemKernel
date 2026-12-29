@@ -1,0 +1,26 @@
+This package contains a copy of libgomp, the OpenMP runtime library of GCC
+(file libgomp.so.1*). MemKernel itself is under the MIT license.
+
+Name: GNU Offloading and Multi Processing Runtime Library (libgomp)
+Copyright: Free Software Foundation, Inc.
+License: GPL-3.0-or-later WITH GCC-exception-3.1
+Source: https://gcc.gnu.org/git/?p=gcc.git;a=tree;f=libgomp
+
+The GCC release that the copy was built from is recorded in the file:
+
+    readelf -p .comment libgomp.so.1
+
+libgomp is free software; you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation; either version 3, or (at your option) any later version.
+
+libgomp is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+Under Section 7 of GPL version 3, you are granted additional permissions
+described in the GCC Runtime Library Exception, version 3.1, as published by the
+Free Software Foundation.
+
+The GNU General Public License is in the file COPYING3, the GCC Runtime Library
+Exception in the file COPYING.RUNTIME.
