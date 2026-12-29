@@ -336,7 +336,7 @@ def check_sdk(archive: Path, tmp: Path) -> None:
             "/link", lib / "memkernel.lib", "ws2_32.lib", cwd=tmp)
         env["PATH"] = os.pathsep.join([*map(str, dll_dirs), env["PATH"]])
     else:
-        run("cc", "-std=gnu11", f"-I{top / 'include'}", src, f"-L{lib}", "-lmemkernel", "-lpthread", "-lm", f"-Wl,-rpath,{lib}", "-o", exe)
+        run("cc", "-std=c11", f"-I{top / 'include'}", src, f"-L{lib}", "-lmemkernel", "-lpthread", "-lm", f"-Wl,-rpath,{lib}", "-o", exe)
     print(" ", run(exe, cwd=tmp, env=env).strip())
 
     code = (

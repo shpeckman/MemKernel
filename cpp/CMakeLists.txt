@@ -181,6 +181,7 @@ set_target_properties(memkernel PROPERTIES
 
 # Pure C11 ABI smoke & concurrency test (verifies include/memkernel.h contains zero C++ types)
 add_executable(test_capi tests/test_capi.c)
+set_target_properties(test_capi PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(test_capi PRIVATE memkernel)
 if(WIN32)
     target_link_libraries(test_capi PRIVATE ws2_32)

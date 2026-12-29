@@ -1,5 +1,9 @@
 /* Strict C11 pure-C test for include/memkernel.h (proves zero C++ types in ABI,
  * host-provided model callbacks, .npz round-trip, U>T>A lock, and concurrent reads/writes). */
+#if !defined(_WIN32) && !defined(__APPLE__)
+#  define _POSIX_C_SOURCE 200809L /* strict C11 hides nanosleep and the sockets; macOS never does */
+#endif
+
 #include "memkernel.h"
 
 #include <math.h>
@@ -19,8 +23,10 @@
 #  define MK_SHUTDOWN_BOTH SD_BOTH
 typedef SOCKET mk_sock_t;
 typedef int mk_socklen_t;
+typedef volatile LONG test_flag_t;
 #else
 #  include <pthread.h>
+#  include <stdatomic.h>
 #  include <sys/socket.h>
 #  include <netinet/in.h>
 #  include <arpa/inet.h>
@@ -32,6 +38,7 @@ typedef int mk_socklen_t;
 #  endif
 typedef int mk_sock_t;
 typedef socklen_t mk_socklen_t;
+typedef atomic_int test_flag_t;
 #endif
 
 #define CHECK(cond) do { \
@@ -40,6 +47,39 @@ typedef socklen_t mk_socklen_t;
         exit(1); \
     } \
 } while (0)
+
+/* Sets a flag that another thread reads. */
+static void flag_set(test_flag_t * flag, int value) {
+#ifdef _WIN32
+    InterlockedExchange(flag, value);
+#else
+    atomic_store(flag, value);
+#endif
+}
+
+/* Returns the value of a flag that another thread sets. */
+static int flag_get(test_flag_t * flag) {
+#ifdef _WIN32
+    return (int)InterlockedCompareExchange(flag, 0, 0);
+#else
+    return atomic_load(flag);
+#endif
+}
+
+/* Writes a path in the temporary folder that no other running test_capi uses. */
+static void temp_path(char * out, size_t cap, const char * name) {
+#ifdef _WIN32
+    char dir[MAX_PATH];
+    DWORD len = GetTempPathA((DWORD)sizeof(dir), dir);
+    CHECK(len > 0 && len < (DWORD)sizeof(dir));
+    int n = snprintf(out, cap, "%stest_capi_%lu_%s", dir, (unsigned long)GetCurrentProcessId(), name);
+#else
+    const char * dir = getenv("TMPDIR");
+    if (dir == NULL || dir[0] == '\0') dir = "/tmp";
+    int n = snprintf(out, cap, "%s/test_capi_%ld_%s", dir, (long)getpid(), name);
+#endif
+    CHECK(n > 0 && (size_t)n < cap);
+}
 
 /* Simple deterministic char tokenizer + bag-of-bytes embedder + lexical reranker callbacks */
 static int cb_tokenize(void * ud, const char * text, int32_t * out_ids, size_t max_ids, size_t * out_n_ids) {
@@ -127,8 +167,8 @@ typedef struct mock_http_server {
     mk_sock_t listen_fd;
     int port;
     int req_count;
-    volatile int hold; /* stall responses while non-zero (slow LLM) */
-    volatile int fail; /* drop connections while non-zero (LLM outage) */
+    test_flag_t hold; /* stall responses while non-zero (slow LLM) */
+    test_flag_t fail; /* drop connections while non-zero (LLM outage) */
 #ifdef _WIN32
     HANDLE thread;
 #else
@@ -197,7 +237,7 @@ static void * mock_http_loop(void * p) {
     for (;;) {
         mk_sock_t c = accept(srv->listen_fd, NULL, NULL);
         if (c == INVALID_SOCKET) break;
-        while (srv->hold) {
+        while (flag_get(&srv->hold)) {
 #ifdef _WIN32
             Sleep(2);
 #else
@@ -205,7 +245,7 @@ static void * mock_http_loop(void * p) {
             nanosleep(&ts, NULL);
 #endif
         }
-        if (srv->fail) {
+        if (flag_get(&srv->fail)) {
             MK_CLOSE_SOCK(c);
             continue;
         }
@@ -280,6 +320,209 @@ static void mock_http_stop(mock_http_server_t * srv) {
 #endif
 }
 
+/* Returns the whole number stored under `key` in the JSON of mk_store_usage_json. */
+static long usage_number(const mk_store_t * store, const char * key) {
+    char * json = NULL;
+    CHECK(mk_store_usage_json(store, &json) == MK_OK);
+    char quoted[64];
+    snprintf(quoted, sizeof(quoted), "\"%s\":", key);
+    const char * at = strstr(json, quoted);
+    CHECK(at != NULL);
+    long value = strtol(at + strlen(quoted), NULL, 10);
+    mk_string_free(json);
+    return value;
+}
+
+/* Returns true when an item of `store` with this id has exactly this text. */
+static bool item_has_text(const mk_store_t * store, uint16_t id, const char * want) {
+    char * text = NULL;
+    CHECK(mk_store_read_item_text(store, id, &text) == MK_OK);
+    bool same = strcmp(text, want) == 0;
+    mk_string_free(text);
+    return same;
+}
+
+/* Returns true when the profile of `store` contains `text`. */
+static bool profile_contains(const mk_store_t * store, const char * text) {
+    char * profile = NULL;
+    CHECK(mk_store_format_profile(store, 12, 6, &profile) == MK_OK);
+    bool found = strstr(profile, text) != NULL;
+    mk_string_free(profile);
+    return found;
+}
+
+/* Writes a file that is not a store. */
+static void write_garbage(const char * path) {
+    FILE * f = fopen(path, "wb");
+    CHECK(f != NULL);
+    CHECK(fputs("this is not an npz file", f) >= 0);
+    CHECK(fclose(f) == 0);
+}
+
+/* Checks the store calls for layout, usage, texts, deletion, style, profile, days and loading. */
+static void test_store_calls(const mk_store_config_t * cfg, const mk_model_provider_t * prov) {
+    mk_store_t * store = NULL;
+    CHECK(mk_store_create(cfg, prov, &store) == MK_OK);
+
+    mk_layout_t want, got;
+    CHECK(mk_compute_layout(cfg, &want) == MK_OK);
+    CHECK(mk_store_get_layout(store, &got) == MK_OK);
+    CHECK(got.layout_bytes == want.layout_bytes);
+    CHECK(got.P == want.P && got.M == want.M && got.dim == want.dim);
+    CHECK(mk_store_pressure(store) == 0.0);
+
+    mk_write_options_t wo = mk_write_options_default();
+    wo.src = MK_SRC_U;
+    wo.tier = MK_TIER_CORE;
+    uint16_t keep = MK_NONE16, gone = MK_NONE16, style = MK_NONE16;
+    CHECK(mk_store_write_item(store, "User lives in Budapest.", &wo, &keep) == MK_OK);
+    CHECK(mk_store_write_item(store, "User owns a red bicycle.", &wo, &gone) == MK_OK);
+    CHECK(mk_store_pressure(store) > 0.0 && mk_store_pressure(store) <= 1.0);
+    CHECK(item_has_text(store, keep, "User lives in Budapest."));
+    CHECK(profile_contains(store, "Budapest") && profile_contains(store, "bicycle"));
+
+    bool deleted = false;
+    CHECK(mk_store_delete_item(store, gone, &deleted) == MK_OK);
+    CHECK(deleted);
+    CHECK(mk_store_delete_item(store, gone, &deleted) == MK_OK);
+    CHECK(!deleted);
+    CHECK(profile_contains(store, "Budapest") && !profile_contains(store, "bicycle"));
+
+    CHECK(mk_store_write_style_focus(store, "Prefers short answers.", &style) == MK_OK);
+    CHECK(style != MK_NONE16 && profile_contains(store, "Prefers short answers."));
+    CHECK(mk_store_write_style_focus(store, "Prefers long answers.", &style) == MK_OK);
+    CHECK(profile_contains(store, "Prefers long answers.") && !profile_contains(store, "Prefers short answers."));
+
+    long day = usage_number(store, "day");
+    CHECK(mk_store_advance_day(store, 0) == MK_OK);
+    CHECK(usage_number(store, "day") == day + 1);
+    CHECK(mk_store_advance_day(store, (int32_t)day + 9) == MK_OK);
+    CHECK(usage_number(store, "day") == day + 9);
+    CHECK(mk_store_advance_day(store, 1) == MK_OK);
+    CHECK(usage_number(store, "day") == day + 9);
+
+    /* A load replaces everything; a load that fails is reported and changes nothing. */
+    char path[512], missing[512], garbage[512], saved[65], now[65];
+    temp_path(path, sizeof(path), "calls.npz");
+    temp_path(missing, sizeof(missing), "missing.npz");
+    temp_path(garbage, sizeof(garbage), "garbage.npz");
+    write_garbage(garbage);
+    CHECK(mk_store_save(store, path) == MK_OK);
+    CHECK(mk_store_snapshot_hash(store, saved) == MK_OK);
+    CHECK(mk_store_write_item(store, "User sold the flat.", &wo, &gone) == MK_OK);
+    CHECK(mk_store_snapshot_hash(store, now) == MK_OK);
+    CHECK(strcmp(saved, now) != 0);
+    CHECK(mk_store_load(store, path) == MK_OK);
+    CHECK(mk_store_snapshot_hash(store, now) == MK_OK);
+    CHECK(strcmp(saved, now) == 0);
+    for (int i = 0; i < 2; ++i) {
+        CHECK(mk_store_load(store, (i == 0) ? missing : garbage) != MK_OK);
+        CHECK(strlen(mk_last_error()) > 0);
+        CHECK(mk_store_snapshot_hash(store, now) == MK_OK);
+        CHECK(strcmp(saved, now) == 0);
+    }
+    CHECK(mk_store_verify_invariants(store) == MK_OK);
+    remove(path);
+    remove(garbage);
+
+    char * text = NULL;
+    CHECK(mk_store_get_layout(NULL, &got) == MK_ERR_INVALID_ARG);
+    CHECK(mk_store_pressure(NULL) == 0.0);
+    CHECK(mk_store_usage_json(store, NULL) == MK_ERR_INVALID_ARG);
+    CHECK(mk_store_advance_day(NULL, 1) == MK_ERR_INVALID_ARG);
+    CHECK(mk_store_delete_item(NULL, keep, &deleted) == MK_ERR_INVALID_ARG);
+    CHECK(mk_store_write_style_focus(store, NULL, &style) == MK_ERR_INVALID_ARG);
+    CHECK(mk_store_read_item_text(NULL, keep, &text) == MK_ERR_INVALID_ARG);
+    CHECK(mk_store_format_profile(store, 12, 6, NULL) == MK_ERR_INVALID_ARG);
+    CHECK(mk_store_load(store, NULL) == MK_ERR_INVALID_ARG);
+    mk_store_destroy(store);
+}
+
+/* Returns the day that the session gives to a new turn ingested without one. */
+static int32_t day_of_next_turn(mk_session_t * session) {
+    CHECK(mk_session_ingest_turn(session, "What day is it?", "ok", NULL, 0, false) == MK_OK);
+    CHECK(mk_session_drain(session) == MK_OK);
+    mk_recent_turn_t * turns = NULL;
+    size_t n = 0;
+    CHECK(mk_session_get_recent_turns(session, &turns, &n) == MK_OK);
+    CHECK(n >= 1);
+    int32_t day = turns[n - 1].day;
+    mk_recent_turns_free(turns, n);
+    return day;
+}
+
+/* Checks the session calls that change the day, end the session and load a saved store. */
+static void test_session_days_and_load(const mk_store_config_t * cfg, const mk_model_provider_t * prov) {
+    mock_http_server_t server;
+    CHECK(mock_http_start(&server) == 0);
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/v1", server.port);
+    mk_llm_config_t llm = mk_llm_config_default();
+    llm.base_url = url;
+    llm.api_key = "test-key";
+    llm.use_cache = false;
+    llm.cache_dir = NULL;
+    llm.audit_path = NULL;
+    llm.max_retries = 0;
+    llm.enforce_go_billing = false;
+    mk_ops_config_t ops = mk_ops_config_default();
+    ops.update_style_focus = false;
+    mk_session_config_t conf = mk_session_config_default();
+    conf.auto_sleep_enabled = false;
+    mk_session_t * session = NULL;
+    CHECK(mk_session_create(cfg, prov, &llm, &ops, &conf, &session) == MK_OK);
+
+    int32_t day = day_of_next_turn(session);
+    CHECK(mk_session_advance_day(session, 0, false) == MK_OK);
+    CHECK(day_of_next_turn(session) == day + 1);
+    CHECK(mk_session_advance_day(session, day + 5, true) == MK_OK);
+    CHECK(day_of_next_turn(session) == day + 5);
+    CHECK(mk_session_end_day(session, 0) == MK_OK);
+    CHECK(day_of_next_turn(session) == day + 6);
+    CHECK(mk_session_end_day(session, day + 9) == MK_OK);
+    CHECK(day_of_next_turn(session) == day + 9);
+    CHECK(mk_session_end_session(session) == MK_OK);
+    CHECK(mk_session_pending_queue(session) == 0);
+    CHECK(mk_session_write_error_count(session) == 0);
+
+    /* Another session continues from the saved store: same content, same day, empty window. */
+    char path[512], missing[512], garbage[512], saved[65], now[65];
+    temp_path(path, sizeof(path), "session_load.npz");
+    temp_path(missing, sizeof(missing), "session_missing.npz");
+    temp_path(garbage, sizeof(garbage), "session_garbage.npz");
+    write_garbage(garbage);
+    CHECK(mk_session_save(session, path) == MK_OK);
+    CHECK(mk_session_snapshot_hash(session, saved) == MK_OK);
+    mk_session_destroy(session);
+    CHECK(mk_session_create(cfg, prov, &llm, &ops, &conf, &session) == MK_OK);
+    CHECK(day_of_next_turn(session) == day);
+    CHECK(mk_session_load(session, path) == MK_OK);
+    CHECK(mk_session_snapshot_hash(session, now) == MK_OK);
+    CHECK(strcmp(saved, now) == 0);
+    mk_recent_turn_t * turns = NULL;
+    size_t n = 99;
+    CHECK(mk_session_get_recent_turns(session, &turns, &n) == MK_OK);
+    CHECK(n == 0 && turns == NULL);
+    for (int i = 0; i < 2; ++i) {
+        CHECK(mk_session_load(session, (i == 0) ? missing : garbage) != MK_OK);
+        CHECK(strlen(mk_last_error()) > 0);
+        CHECK(mk_session_snapshot_hash(session, now) == MK_OK);
+        CHECK(strcmp(saved, now) == 0);
+    }
+    CHECK(day_of_next_turn(session) == day + 10);
+    CHECK(mk_session_verify_invariants(session) == MK_OK);
+    remove(path);
+    remove(garbage);
+
+    CHECK(mk_session_advance_day(NULL, 0, false) == MK_ERR_INVALID_ARG);
+    CHECK(mk_session_end_day(NULL, 0) == MK_ERR_INVALID_ARG);
+    CHECK(mk_session_end_session(NULL) == MK_ERR_INVALID_ARG);
+    CHECK(mk_session_load(NULL, path) == MK_ERR_INVALID_ARG);
+    CHECK(mk_session_load(session, NULL) == MK_ERR_INVALID_ARG);
+    mk_session_destroy(session);
+    mock_http_stop(&server);
+}
+
 int main(void) {
     mk_store_config_t cfg = mk_store_config_default(64 * 1024);
     mk_layout_t lay;
@@ -331,16 +574,7 @@ int main(void) {
     char h1[65], h2[65];
     CHECK(mk_store_snapshot_hash(st, h1) == MK_OK);
     char tmp_npz[512];
-#ifdef _WIN32
-    {
-        char tdir[MAX_PATH];
-        DWORD n = GetTempPathA((DWORD)sizeof(tdir), tdir);
-        CHECK(n > 0 && n < (DWORD)sizeof(tdir));
-        snprintf(tmp_npz, sizeof(tmp_npz), "%stest_capi_store.npz", tdir);
-    }
-#else
-    snprintf(tmp_npz, sizeof(tmp_npz), "/tmp/test_capi_store.npz");
-#endif
+    temp_path(tmp_npz, sizeof(tmp_npz), "store.npz");
     CHECK(mk_store_save(st, tmp_npz) == MK_OK);
 
     mk_store_t * st2 = NULL;
@@ -505,16 +739,7 @@ int main(void) {
         CHECK(p1 > 0.0 && p1 <= 1.0);
         CHECK(mk_session_verify_invariants(msess) == MK_OK);
         char sess_npz[512];
-#ifdef _WIN32
-        {
-            char tdir[MAX_PATH];
-            DWORD n = GetTempPathA((DWORD)sizeof(tdir), tdir);
-            CHECK(n > 0 && n < (DWORD)sizeof(tdir));
-            snprintf(sess_npz, sizeof(sess_npz), "%stest_capi_session_flush.npz", tdir);
-        }
-#else
-        snprintf(sess_npz, sizeof(sess_npz), "/tmp/test_capi_session_flush.npz");
-#endif
+        temp_path(sess_npz, sizeof(sess_npz), "session_flush.npz");
         CHECK(mk_session_save(msess, sess_npz) == MK_OK);
         remove(sess_npz);
         mk_session_destroy(msess);
@@ -548,16 +773,7 @@ int main(void) {
         CHECK(mk_session_ingest_turn(esess, "svc-err first turn port 54321.", "ok", NULL, 1, false) == MK_OK);
         CHECK(mk_session_ingest_turn(esess, "svc-err second turn port 54321.", "ok", NULL, 1, false) == MK_OK);
         char err_npz[512];
-#ifdef _WIN32
-        {
-            char tdir[MAX_PATH];
-            DWORD n = GetTempPathA((DWORD)sizeof(tdir), tdir);
-            CHECK(n > 0 && n < (DWORD)sizeof(tdir));
-            snprintf(err_npz, sizeof(err_npz), "%stest_capi_session_err.npz", tdir);
-        }
-#else
-        snprintf(err_npz, sizeof(err_npz), "/tmp/test_capi_session_err.npz");
-#endif
+        temp_path(err_npz, sizeof(err_npz), "session_err.npz");
         /* save() waits for idle and succeeds even after a background write job failed */
         CHECK(mk_session_save(esess, err_npz) == MK_OK);
         CHECK(mk_session_write_error_count(esess) >= 1);
@@ -659,7 +875,7 @@ int main(void) {
         rscfg.window_k = 1;
         rsess = NULL;
         CHECK(mk_session_create(&cfg, &prov, &rlcfg, &rocfg, &rscfg, &rsess) == MK_OK);
-        rsrv.hold = 1;
+        flag_set(&rsrv.hold, 1);
         for (int i = 0; i < 40; ++i) {
             char utext[64];
             snprintf(utext, sizeof(utext), "backlog turn %d", i);
@@ -670,7 +886,7 @@ int main(void) {
         CHECK(strcmp(rturns[0].user, "backlog turn 0") == 0);
         CHECK(strcmp(rturns[39].user, "backlog turn 39") == 0);
         mk_recent_turns_free(rturns, rn);
-        rsrv.hold = 0;
+        flag_set(&rsrv.hold, 0);
         CHECK(mk_session_drain(rsess) == MK_OK);
         CHECK(mk_session_get_recent_turns(rsess, &rturns, &rn) == MK_OK);
         CHECK(rn == 1);
@@ -678,7 +894,7 @@ int main(void) {
         mk_recent_turns_free(rturns, rn);
 
         /* Turns whose commit failed stay visible, but only up to the soft cap. */
-        rsrv.fail = 1;
+        flag_set(&rsrv.fail, 1);
         for (int i = 0; i < 40; ++i) {
             CHECK(mk_session_ingest_turn(rsess, "outage turn", "ok", NULL, 1, false) == MK_OK);
         }
@@ -687,11 +903,14 @@ int main(void) {
         CHECK(mk_session_get_recent_turns(rsess, &rturns, &rn) == MK_OK);
         CHECK(rn == 16);
         mk_recent_turns_free(rturns, rn);
-        rsrv.fail = 0;
+        flag_set(&rsrv.fail, 0);
 
         mk_session_destroy(rsess);
         mock_http_stop(&rsrv);
     }
+
+    test_store_calls(&cfg, &prov);
+    test_session_days_and_load(&cfg, &prov);
 
     printf("test_capi: ALL C11 ABI & CONCURRENCY CHECKS PASSED (hash=%s)\n", h1);
     return 0;

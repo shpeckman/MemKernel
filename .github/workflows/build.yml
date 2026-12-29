@@ -138,6 +138,18 @@ jobs:
       - name: Run test_capi
         run: PATH="$PWD/../llama.cpp/${{ matrix.llama_build }}/bin:$PATH" build/${{ matrix.dir }}/test_capi
 
+      # Exits with an error on any data race. The sysctl is for sanitizers that cannot start with the
+      # address randomization of newer kernels.
+      - name: Run test_capi with ThreadSanitizer
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo sysctl -q vm.mmap_rnd_bits=28
+          cmake -S cpp -B build/tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DMK_BUILD_PYTHON=OFF \
+            -DCMAKE_C_FLAGS=-fsanitize=thread -DCMAKE_CXX_FLAGS=-fsanitize=thread \
+            -DLLAMA_CPP_DIR="$PWD/../llama.cpp" -DLLAMA_CPP_BUILD_DIR="$PWD/../llama.cpp/${{ matrix.llama_build }}"
+          cmake --build build/tsan
+          build/tsan/test_capi
+
       - name: Run pytest
         run: python -m pytest -rs
 
