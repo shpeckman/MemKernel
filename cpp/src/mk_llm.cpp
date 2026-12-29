@@ -418,6 +418,7 @@ bool CancelToken::wait_for(double seconds) {
 
 CancelScope::CancelScope(CancelToken & token) : outer_(t_cancel) { t_cancel = &token; }
 CancelScope::~CancelScope() { t_cancel = outer_; }
+CancelToken * CancelScope::current() { return t_cancel; }
 
 // ================================================================ Replies
 // Collects one reply, whole or streamed, and knows whether it is complete.
@@ -1113,6 +1114,7 @@ LLMResponse LLMClient::run(const json & messages, const ChatRequestOptions & opt
         ov = override_fn_;
     }
     if (ov) {
+        if (t_cancel && t_cancel->cancelled()) throw RequestCancelledError("request was cancelled");
         if (auto got = ov(payload, key, opts.tag)) return deliver(std::move(*got));
     }
     const std::string cfile = opts.use_cache.value_or(cfg_.use_cache) ? cache_file_path(model, key) : "";

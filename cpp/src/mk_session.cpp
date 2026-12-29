@@ -23,6 +23,18 @@ std::uintptr_t native_handle_to_uintptr(HandleT h) {
     }
 }
 
+// Lets both the closing session and the caller's own token end the requests of the current thread.
+class CallScope {
+public:
+    explicit CallScope(CancelToken & closing)
+        : token_([&closing, outer = CancelScope::current()]() { return closing.cancelled() || (outer && outer->cancelled()); }),
+          scope_(token_) {}
+
+private:
+    CancelToken token_;
+    CancelScope scope_;
+};
+
 }  // namespace
 
 Session::Session(
@@ -34,6 +46,7 @@ Session::Session(
     : store_(std::move(store)),
       llm_(std::move(llm)),
       cfg_(session_cfg),
+      window_k_(session_cfg.window_k),
       ops_cfg_(ops_cfg),
       updater_(llm_, ops_cfg),
       sleeper_(llm_, ops_cfg),
@@ -51,10 +64,13 @@ Session::Session(
     pf_thread_ = std::thread(&Session::prefetch_loop, this);
 }
 
+void Session::shutdown() {
+    closing_.cancel();
+    if (pause_gate_) pause_gate_->shutdown();
+}
+
 Session::~Session() {
-    if (pause_gate_) {
-        pause_gate_->shutdown();
-    }
+    shutdown();
     {
         std::lock_guard<std::mutex> lk(pf_mu_);
         pf_stop_ = true;
@@ -91,6 +107,7 @@ void Session::record_write_error(const std::exception_ptr & eptr) {
 }
 
 void Session::worker_loop() {
+    const CancelScope scope(closing_);
     while (true) {
         Job job;
         {
@@ -118,7 +135,9 @@ void Session::worker_loop() {
                     break;
                 }
                 case JobKind::END_DAY: {
-                    auto r = exec_end_day(job.day);
+                    std::optional<SleepResult> r;
+                    const bool begun = job.flag1 && job.day.has_value() && *job.day <= cur_day_;
+                    if (!begun) r = exec_end_day(job.day);
                     if (job.sleep_prom) job.sleep_prom->set_value(std::move(r));
                     break;
                 }
@@ -166,7 +185,7 @@ void Session::worker_loop() {
 }
 
 size_t Session::live_turns_soft_cap() const {
-    const size_t keep_min = cfg_.window_k > 0 ? static_cast<size_t>(cfg_.window_k) : 0;
+    const size_t keep_min = static_cast<size_t>(std::max(0, window_k_.load()));
     return std::max<size_t>(
         keep_min + static_cast<size_t>(std::max<int32_t>(1, ops_cfg_.evict_chunk)) * 2,
         16
@@ -174,7 +193,7 @@ size_t Session::live_turns_soft_cap() const {
 }
 
 void Session::trim_live_turns_locked() {
-    const size_t keep_min = cfg_.window_k > 0 ? static_cast<size_t>(cfg_.window_k) : 0;
+    const size_t keep_min = static_cast<size_t>(std::max(0, window_k_.load()));
     while (live_turns_.size() > keep_min && live_turns_.front().seq <= flushed_through_seq_) {
         live_turns_.pop_front();
     }
@@ -295,22 +314,16 @@ void Session::push_turn_worker(const Turn & t, uint64_t live_seq) {
             recent_user_notes_.erase(recent_user_notes_.begin(), recent_user_notes_.end() - 12);
         }
     }
-    if (cfg_.window_k <= 0) {
-        pending_flush_.push_back(t);
-        pending_seqs_.push_back(live_seq);
+    recent_turns_.push_back(t);
+    recent_seqs_.push_back(live_seq);
+    const size_t keep = static_cast<size_t>(std::max(0, window_k_.load()));
+    if (recent_turns_.size() > keep) {
+        const auto n = static_cast<std::ptrdiff_t>(recent_turns_.size() - keep);
+        pending_flush_.insert(pending_flush_.end(), recent_turns_.begin(), recent_turns_.begin() + n);
+        recent_turns_.erase(recent_turns_.begin(), recent_turns_.begin() + n);
+        pending_seqs_.insert(pending_seqs_.end(), recent_seqs_.begin(), recent_seqs_.begin() + n);
+        recent_seqs_.erase(recent_seqs_.begin(), recent_seqs_.begin() + n);
         flush_pending_worker(false);
-    } else {
-        recent_turns_.push_back(t);
-        recent_seqs_.push_back(live_seq);
-        if (static_cast<int32_t>(recent_turns_.size()) > cfg_.window_k) {
-            Turn evicted = std::move(recent_turns_.front());
-            recent_turns_.erase(recent_turns_.begin());
-            uint64_t evicted_seq = recent_seqs_.front();
-            recent_seqs_.erase(recent_seqs_.begin());
-            pending_flush_.push_back(std::move(evicted));
-            pending_seqs_.push_back(evicted_seq);
-            flush_pending_worker(false);
-        }
     }
     maybe_auto_sleep_worker();
     last_activity_s_ = steady_sec();
@@ -617,21 +630,24 @@ json Session::build_messages(
     const std::vector<ReadHit> & recalled_hits,
     bool include_window
 ) const {
+    return compose_messages(user, tool, recalled_hits, include_window ? prompt_turns() : std::vector<Turn>{});
+}
+
+json Session::compose_messages(
+    const std::string & user,
+    const std::string & tool,
+    const std::vector<ReadHit> & recalled_hits,
+    const std::vector<Turn> & history
+) const {
     auto prof = store_->build_profile_sections(cfg_.profile_max_user, cfg_.profile_max_ai);
     std::string sys_prompt = build_system_prompt(cfg_.persona_prompt, cfg_.caller_system, format_profile_block(prof));
     json msgs = json::array();
     msgs.push_back({{"role", "system"}, {"content", sys_prompt}});
 
-    if (include_window) {
-        // Bound the prompt even when a write backlog keeps many uncommitted turns live.
-        const std::vector<Turn> hist = recent_turns();
-        const size_t cap = live_turns_soft_cap();
-        for (size_t i = hist.size() > cap ? hist.size() - cap : 0; i < hist.size(); ++i) {
-            const Turn & t = hist[i];
-            std::string u_txt = format_turn_user_content(t.user, t.tool, "", static_cast<size_t>(cfg_.full_context_max_tool_chars));
-            if (!u_txt.empty()) msgs.push_back({{"role", "user"}, {"content", u_txt}});
-            if (!t.assistant.empty()) msgs.push_back({{"role", "assistant"}, {"content", t.assistant}});
-        }
+    for (const Turn & t : history) {
+        std::string u_txt = format_turn_user_content(t.user, t.tool, "", static_cast<size_t>(cfg_.full_context_max_tool_chars));
+        if (!u_txt.empty()) msgs.push_back({{"role", "user"}, {"content", u_txt}});
+        if (!t.assistant.empty()) msgs.push_back({{"role", "assistant"}, {"content", t.assistant}});
     }
 
     std::string rec_block = format_recalled_block(recalled_hits);
@@ -651,6 +667,15 @@ std::vector<Turn> Session::recent_turns() const {
     }
     return out;
 }
+
+std::vector<Turn> Session::prompt_turns() const {
+    std::vector<Turn> turns = recent_turns();
+    const size_t cap = live_turns_soft_cap();
+    if (turns.size() > cap) turns.erase(turns.begin(), turns.end() - static_cast<std::ptrdiff_t>(cap));
+    return turns;
+}
+
+void Session::set_window_k(int32_t window_k) { window_k_.store(window_k); }
 
 void Session::ingest_turn_async(
     const std::string & user,
@@ -788,6 +813,22 @@ SleepResult Session::end_day(std::optional<int32_t> next_day) {
     return r.value_or(SleepResult{});
 }
 
+std::optional<SleepResult> Session::start_day(int32_t day) {
+    auto prom = std::make_shared<std::promise<std::optional<SleepResult>>>();
+    auto fut = prom->get_future();
+    Job j;
+    j.kind = JobKind::END_DAY;
+    j.day = day;
+    j.flag1 = true;
+    j.sleep_prom = prom;
+    {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        queue_.push_back(std::move(j));
+    }
+    q_cv_.notify_one();
+    return fut.get();
+}
+
 SleepResult Session::end_session() {
     drain();
     return end_day(cur_day_atomic_.load());
@@ -825,10 +866,13 @@ ChatResult Session::chat(
     std::optional<int32_t> max_tokens
 ) {
     if (day.has_value() && *day > cur_day_atomic_.load()) {
-        end_day(*day);
+        start_day(*day);
     }
+    const CallScope scope(closing_);
+    // Taken before the recall: a turn committed in between is then in the prompt twice, never missing.
+    const std::vector<Turn> history = prompt_turns();
     auto pkg = recall(user, record_hits);
-    json msgs = build_messages(user, tool, pkg.read.hits, true);
+    json msgs = compose_messages(user, tool, pkg.read.hits, history);
 
     ChatRequestOptions ro;
     ro.model = cfg_.model;
@@ -867,6 +911,7 @@ ChatResult Session::answer_probe(
     std::optional<std::string> reasoning_effort,
     std::optional<int32_t> max_tokens
 ) {
+    const CallScope scope(closing_);
     auto pkg = recall(query, false);
     json msgs = build_messages(query, "", pkg.read.hits, false);
 

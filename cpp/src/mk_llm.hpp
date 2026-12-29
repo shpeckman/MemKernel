@@ -49,6 +49,9 @@ public:
     CancelScope(const CancelScope &) = delete;
     CancelScope & operator=(const CancelScope &) = delete;
 
+    // The token that counts on the current thread, or null.
+    static CancelToken * current();
+
 private:
     CancelToken * outer_;
 };

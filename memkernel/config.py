@@ -314,7 +314,7 @@ class SessionConfig:
     persona_prompt_file: Optional[str] = None
     caller_system: str = ""
     # Prompt-size controlling parameters
-    window_k: int = 4
+    window_k: int = 4  # turns always in the prompt; older ones stay in it until they are stored, in batches of ops.evict_chunk
     # Facts beyond this limit are only found by direct questions, so keep it above the number of lasting user facts.
     profile_max_user: int = 48
     profile_max_ai: int = 6

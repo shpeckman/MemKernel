@@ -149,6 +149,28 @@ PyType_Slot pystore_slots[] = {
     {0, nullptr}
 };
 
+// Lets Ctrl+C end the LLM requests of the current thread. The thread must not hold the GIL.
+class CtrlCScope {
+public:
+    CtrlCScope() : token_(run_signal_handlers), scope_(token_) {}
+
+private:
+    static bool run_signal_handlers() {
+        nb::gil_scoped_acquire gil;
+        if (PyErr_CheckSignals() != 0) throw nb::python_error();
+        return false;
+    }
+
+    mk::CancelToken token_;
+    mk::CancelScope scope_;
+};
+
+// Releases the GIL during LLM requests of the current thread and lets Ctrl+C end them.
+struct InterruptibleRequests {
+    nb::gil_scoped_release release;
+    CtrlCScope ctrl_c;
+};
+
 // ---- GC-aware PyLLMClient (supports optional Python override/mock callback cleanly)
 struct PyLLMClient {
     std::shared_ptr<mk::LLMClient> impl;
@@ -222,36 +244,65 @@ PyType_Slot pyllm_slots[] = {
     {0, nullptr}
 };
 
-// ---- GC-aware PySession (keeps PyStore and PyLLMClient alive while background worker runs!)
-struct PySession {
-    std::unique_ptr<mk::Session> impl;
+// The native session with the Python objects its callbacks use. Shared by the Python object and every running call, so
+// that close() on one thread never frees what a call on another thread still needs.
+struct SessionCore {
+    std::unique_ptr<mk::Session> session;
     PyObject * py_store = nullptr;
     PyObject * py_llm   = nullptr;
 
-    PySession(nb::object store_obj, nb::object llm_obj, const mk::SessionConfig & sc, const mk::OpsConfig & oc) {
-        auto & ps = nb::cast<PyStore &>(store_obj);
-        auto & pl = nb::cast<PyLLMClient &>(llm_obj);
-        py_store = store_obj.inc_ref().ptr();
-        py_llm   = llm_obj.inc_ref().ptr();
-        impl = std::make_unique<mk::Session>(ps.impl, pl.impl, sc, oc);
-    }
+    SessionCore() = default;
+    SessionCore(const SessionCore &) = delete;
+    SessionCore & operator=(const SessionCore &) = delete;
 
-    void close() {
-        {
-            nb::gil_scoped_release rel;
-            impl.reset();  // stops & joins background worker BEFORE releasing Python store/llm refs!
+    ~SessionCore() {
+        if (!Py_IsInitialized()) {
+            session.reset();
+            return;
         }
+        // The session's threads may wait for the GIL, so they are joined without it and before the references go.
+        if (PyGILState_Check()) {
+            nb::gil_scoped_release rel;
+            session.reset();
+        } else {
+            session.reset();
+        }
+        nb::gil_scoped_acquire gil;
         Py_CLEAR(py_store);
         Py_CLEAR(py_llm);
     }
+};
 
-    ~PySession() {
-        if (Py_IsInitialized()) {
-            nb::gil_scoped_acquire gil;
-            close();
-        } else {
-            impl.reset();
-        }
+// ---- GC-aware PySession (keeps PyStore and PyLLMClient alive while background worker runs!)
+struct PySession {
+    std::shared_ptr<SessionCore> core;  // null once closed; read and written with the GIL held
+
+    PySession(nb::object store_obj, nb::object llm_obj, const mk::SessionConfig & sc, const mk::OpsConfig & oc)
+        : core(std::make_shared<SessionCore>()) {
+        auto & ps = nb::cast<PyStore &>(store_obj);
+        auto & pl = nb::cast<PyLLMClient &>(llm_obj);
+        core->py_store = store_obj.inc_ref().ptr();
+        core->py_llm   = llm_obj.inc_ref().ptr();
+        core->session = std::make_unique<mk::Session>(ps.impl, pl.impl, sc, oc);
+    }
+
+    // Runs `f` on the native session without the GIL. Raises RuntimeError once closed.
+    template <typename F>
+    auto call(F && f) const {
+        std::shared_ptr<SessionCore> held = core;
+        if (!held) throw std::runtime_error("session is closed");
+        nb::gil_scoped_release rel;
+        const std::shared_ptr<SessionCore> running = std::move(held);
+        return f(*running->session);
+    }
+
+    void close() {
+        std::shared_ptr<SessionCore> last = std::move(core);
+        core.reset();
+        if (!last) return;
+        nb::gil_scoped_release rel;
+        last->session->shutdown();
+        last.reset();
     }
 };
 
@@ -259,8 +310,10 @@ int pysess_tp_traverse(PyObject * self, visitproc visit, void * arg) {
     Py_VISIT(Py_TYPE(self));
     if (nb::inst_ready(self)) {
         PySession * p = nb::inst_ptr<PySession>(self);
-        Py_VISIT(p->py_store);
-        Py_VISIT(p->py_llm);
+        if (p->core) {
+            Py_VISIT(p->core->py_store);
+            Py_VISIT(p->core->py_llm);
+        }
     }
     return 0;
 }
@@ -751,7 +804,7 @@ NB_MODULE(_native, m) {
             if (!tools_json.empty()) o.tools = json::parse(tools_json);
             if (!tool_choice_json.empty()) o.tool_choice = json::parse(tool_choice_json);
             json msgs = json::parse(messages_json);
-            nb::gil_scoped_release rel;
+            InterruptibleRequests requests;
             return c.impl->chat(msgs, o);
         }, nb::arg("messages_json"), nb::arg("opts") = mk::ChatRequestOptions{},
            nb::arg("response_format_json") = "", nb::arg("tools_json") = "", nb::arg("tool_choice_json") = "")
@@ -762,7 +815,7 @@ NB_MODULE(_native, m) {
             json sch = json::parse(schema_json);
             std::pair<std::optional<json>, mk::LLMResponse> pr;
             {
-                nb::gil_scoped_release rel;
+                InterruptibleRequests requests;
                 pr = c.impl->chat_json(msgs, schema_name, sch, opts);
             }
             std::optional<std::string> obj_str;
@@ -779,11 +832,11 @@ NB_MODULE(_native, m) {
                     on_delta(delta);
                 };
             }
-            nb::gil_scoped_release rel;
+            InterruptibleRequests requests;
             return c.impl->chat_stream(msgs, cb, opts);
         }, nb::arg("messages_json"), nb::arg("on_delta") = nb::none(), nb::arg("opts") = mk::ChatRequestOptions{})
         .def("get_usage_json", [](PyLLMClient & c) {
-            nb::gil_scoped_release rel;
+            InterruptibleRequests requests;
             return c.impl->get_usage().dump();
         })
         .def("stats_json", [](const PyLLMClient & c) { return c.impl->stats_json().dump(); });
@@ -925,78 +978,72 @@ NB_MODULE(_native, m) {
     nb::class_<PySession>(m, "Session", nb::type_slots(pysess_slots))
         .def(nb::init<nb::object, nb::object, const mk::SessionConfig &, const mk::OpsConfig &>(),
              nb::arg("store"), nb::arg("llm"), nb::arg("session_cfg") = mk::SessionConfig{}, nb::arg("ops_cfg") = mk::OpsConfig{})
-        .def_prop_ro("cur_day", [](const PySession & s) { return s.impl->cur_day(); })
-        .def_prop_ro("turn_counter", [](const PySession & s) { return s.impl->turn_counter(); })
-        .def_prop_ro("turns_since_sleep", [](const PySession & s) { return s.impl->turns_since_sleep(); })
-        .def("recent_turns", [](const PySession & s) { nb::gil_scoped_release rel; return s.impl->recent_turns(); },
+        .def_prop_ro("cur_day", [](const PySession & s) { return s.call([&](mk::Session & x) { return x.cur_day(); }); })
+        .def_prop_ro("turn_counter", [](const PySession & s) { return s.call([&](mk::Session & x) { return x.turn_counter(); }); })
+        .def_prop_ro("turns_since_sleep", [](const PySession & s) { return s.call([&](mk::Session & x) { return x.turns_since_sleep(); }); })
+        .def("recent_turns", [](const PySession & s) { return s.call([&](mk::Session & x) { return x.recent_turns(); }); },
              "Returns the turns of the prompt window plus those still waiting for their commit, oldest first.")
-        .def_prop_ro("last_auto_sleep", [](const PySession & s) { nb::gil_scoped_release rel; return s.impl->last_auto_sleep(); })
-        .def("set_persona_prompt", [](PySession & s, const std::string & p) { nb::gil_scoped_release rel; s.impl->set_persona_prompt(p); })
-        .def("pending_queue_size", [](const PySession & s) { nb::gil_scoped_release rel; return s.impl->pending_queue_size(); })
+        .def("prompt_turns", [](const PySession & s) { return s.call([&](mk::Session & x) { return x.prompt_turns(); }); },
+             "Returns the newest of `recent_turns`, as many as a prompt may hold.")
+        .def("set_window_k", [](PySession & s, int32_t k) { return s.call([&](mk::Session & x) { return x.set_window_k(k); }); },
+             nb::arg("window_k"))
+        .def_prop_ro("last_auto_sleep", [](const PySession & s) { return s.call([&](mk::Session & x) { return x.last_auto_sleep(); }); })
+        .def("set_persona_prompt", [](PySession & s, const std::string & p) { return s.call([&](mk::Session & x) { return x.set_persona_prompt(p); }); })
+        .def("pending_queue_size", [](const PySession & s) { return s.call([&](mk::Session & x) { return x.pending_queue_size(); }); })
         .def("prefetch", [](PySession & s, const std::string & partial_text,
                             std::optional<int32_t> max_items, std::optional<int32_t> token_budget) {
-            nb::gil_scoped_release rel;
-            s.impl->prefetch(partial_text, max_items, token_budget);
+            return s.call([&](mk::Session & x) { return x.prefetch(partial_text, max_items, token_budget); });
         }, nb::arg("partial_text"), nb::arg("max_items") = std::nullopt, nb::arg("token_budget") = std::nullopt)
         .def("wait_prefetch", [](PySession & s) {
-            nb::gil_scoped_release rel;
-            s.impl->wait_prefetch();
+            return s.call([&](mk::Session & x) { return x.wait_prefetch(); });
         })
         .def("pause", [](PySession & s) {
-            nb::gil_scoped_release rel;
-            s.impl->pause();
+            return s.call([&](mk::Session & x) { return x.pause(); });
         })
         .def("resume", [](PySession & s) {
-            nb::gil_scoped_release rel;
-            s.impl->resume();
+            return s.call([&](mk::Session & x) { return x.resume(); });
         })
-        .def_prop_ro("is_paused", [](const PySession & s) { nb::gil_scoped_release rel; return s.impl->is_paused(); })
+        .def_prop_ro("is_paused", [](const PySession & s) { return s.call([&](mk::Session & x) { return x.is_paused(); }); })
         .def("set_gpu_priority", [](PySession & s, int32_t priority_level) {
-            return s.impl->set_gpu_priority(priority_level);
+            return s.call([&](mk::Session & x) { return x.set_gpu_priority(priority_level); });
         }, nb::arg("priority_level"))
         .def("set_cpu_affinity", [](PySession & s, const std::vector<int32_t> & cpus, int32_t n_threads) {
-            nb::gil_scoped_release rel;
-            return s.impl->set_cpu_affinity(cpus, n_threads);
+            return s.call([&](mk::Session & x) { return x.set_cpu_affinity(cpus, n_threads); });
         }, nb::arg("cpus"), nb::arg("n_threads") = 0)
         .def("recall", [](PySession & s, const std::string & q, bool record_hits,
                           std::optional<int32_t> max_items, std::optional<int32_t> token_budget) {
-            nb::gil_scoped_release rel;
-            return s.impl->recall(q, record_hits, max_items, token_budget);
+            return s.call([&](mk::Session & x) { return x.recall(q, record_hits, max_items, token_budget); });
         }, nb::arg("query"), nb::arg("record_hits") = true, nb::arg("max_items") = std::nullopt, nb::arg("token_budget") = std::nullopt)
         .def("build_messages_json", [](const PySession & s, const std::string & user, const std::string & tool,
                                        const std::vector<mk::ReadHit> & hits, bool include_window) {
-            nb::gil_scoped_release rel;
-            return s.impl->build_messages(user, tool, hits, include_window).dump(-1, ' ', false, json::error_handler_t::replace);
+            return s.call([&](mk::Session & x) { return x.build_messages(user, tool, hits, include_window).dump(-1, ' ', false, json::error_handler_t::replace); });
         }, nb::arg("user"), nb::arg("tool") = "", nb::arg("recalled_hits") = std::vector<mk::ReadHit>{}, nb::arg("include_window") = true)
         .def("ingest_turn_async", [](PySession & s, const std::string & user, const std::string & assistant,
                                      const std::string & tool, std::optional<int32_t> day, bool sleep_on_day_change) {
-            nb::gil_scoped_release rel;
-            s.impl->ingest_turn_async(user, assistant, tool, day, sleep_on_day_change);
+            return s.call([&](mk::Session & x) { return x.ingest_turn_async(user, assistant, tool, day, sleep_on_day_change); });
         }, nb::arg("user"), nb::arg("assistant") = "", nb::arg("tool") = "",
            nb::arg("day") = std::nullopt, nb::arg("sleep_on_day_change") = true)
-        .def("drain", [](PySession & s) { nb::gil_scoped_release rel; s.impl->drain(); })
+        .def("drain", [](PySession & s) { return s.call([&](mk::Session & x) { return x.drain(); }); })
         .def("flush", [](PySession & s, bool include_window) {
-            nb::gil_scoped_release rel;
-            s.impl->flush(include_window);
+            return s.call([&](mk::Session & x) { return x.flush(include_window); });
         }, nb::arg("include_window") = true)
-        .def_prop_ro("write_error_count", [](const PySession & s) { return s.impl->write_error_count(); })
-        .def_prop_ro("last_write_error", [](const PySession & s) { nb::gil_scoped_release rel; return s.impl->last_write_error(); })
+        .def_prop_ro("write_error_count", [](const PySession & s) { return s.call([&](mk::Session & x) { return x.write_error_count(); }); })
+        .def_prop_ro("last_write_error", [](const PySession & s) { return s.call([&](mk::Session & x) { return x.last_write_error(); }); })
         .def("advance_day", [](PySession & s, std::optional<int32_t> next_day, bool consolidate) {
-            nb::gil_scoped_release rel;
-            return s.impl->advance_day(next_day, consolidate);
+            return s.call([&](mk::Session & x) { return x.advance_day(next_day, consolidate); });
         }, nb::arg("next_day") = std::nullopt, nb::arg("consolidate") = false)
         .def("sleep_now", [](PySession & s, bool advance_day_after, bool flush_window) {
-            nb::gil_scoped_release rel;
-            return s.impl->sleep_now(advance_day_after, flush_window);
+            return s.call([&](mk::Session & x) { return x.sleep_now(advance_day_after, flush_window); });
         }, nb::arg("advance_day") = true, nb::arg("flush_window") = false)
         .def("end_day", [](PySession & s, std::optional<int32_t> next_day) {
-            nb::gil_scoped_release rel;
-            return s.impl->end_day(next_day);
+            return s.call([&](mk::Session & x) { return x.end_day(next_day); });
         }, nb::arg("next_day") = std::nullopt)
-        .def("end_session", [](PySession & s) { nb::gil_scoped_release rel; return s.impl->end_session(); })
+        .def("start_day", [](PySession & s, int32_t day) {
+            return s.call([&](mk::Session & x) { return x.start_day(day); });
+        }, nb::arg("day"), "Ends the current day unless `day` has begun once the queued writes are done.")
+        .def("end_session", [](PySession & s) { return s.call([&](mk::Session & x) { return x.end_session(); }); })
         .def("ingest_subagent_report", [](PySession & s, const std::string & task, const std::string & report, std::optional<int32_t> day) {
-            nb::gil_scoped_release rel;
-            return s.impl->ingest_subagent_report(task, report, day);
+            return s.call([&](mk::Session & x) { return x.ingest_subagent_report(task, report, day); });
         }, nb::arg("task"), nb::arg("report"), nb::arg("day") = std::nullopt)
         .def("chat", [](PySession & s, const std::string & user, const std::string & tool,
                         std::optional<int32_t> day, bool record_hits, const std::string & tag, nb::object on_delta,
@@ -1008,19 +1055,17 @@ NB_MODULE(_native, m) {
                     on_delta(delta);
                 };
             }
-            nb::gil_scoped_release rel;
-            return s.impl->chat(user, tool, day, record_hits, tag, cb, reasoning_effort, max_tokens);
+            return s.call([&](mk::Session & x) { const CtrlCScope ctrl_c; return x.chat(user, tool, day, record_hits, tag, cb, reasoning_effort, max_tokens); });
         }, nb::arg("user"), nb::arg("tool") = "", nb::arg("day") = std::nullopt,
            nb::arg("record_hits") = true, nb::arg("tag") = "chat", nb::arg("on_delta") = nb::none(),
            nb::arg("reasoning_effort") = std::nullopt, nb::arg("max_tokens") = std::nullopt)
         .def("answer_probe", [](PySession & s, const std::string & q, const std::string & tag,
                                 std::optional<std::string> reasoning_effort, std::optional<int32_t> max_tokens) {
-            nb::gil_scoped_release rel;
-            return s.impl->answer_probe(q, tag, reasoning_effort, max_tokens);
+            return s.call([&](mk::Session & x) { const CtrlCScope ctrl_c; return x.answer_probe(q, tag, reasoning_effort, max_tokens); });
         }, nb::arg("query"), nb::arg("tag") = "probe",
            nb::arg("reasoning_effort") = std::nullopt, nb::arg("max_tokens") = std::nullopt)
-        .def("save", [](PySession & s, const std::string & path) { nb::gil_scoped_release rel; s.impl->save(path); })
-        .def("load", [](PySession & s, const std::string & path) { nb::gil_scoped_release rel; s.impl->load(path); })
+        .def("save", [](PySession & s, const std::string & path) { return s.call([&](mk::Session & x) { return x.save(path); }); })
+        .def("load", [](PySession & s, const std::string & path) { return s.call([&](mk::Session & x) { return x.load(path); }); })
         .def("close", &PySession::close);
 
     m.def("set_gpu_priority", &mk::set_gpu_priority, nb::arg("priority_level"));
