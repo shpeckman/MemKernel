@@ -275,7 +275,7 @@ class RetrievalConfig:
     embed_api_key: Optional[str] = _secret(default=None)
     embed_api_key_env: str = "OPENAI_API_KEY"
     embed_api_model: str = "text-embedding-3-small"
-    rerank_enabled: bool = True
+    rerank_enabled: Optional[bool] = None  # None: on, except for openai_api, which has only a spelling-based one
 
 
 @dataclass
