@@ -3019,6 +3019,15 @@ ReadResult Store::read(
     std::vector<ReadHit> kept;
     int32_t used_tok = 0;
     std::vector<uint16_t> hit_ids_to_record;
+    // Keeps candidate i. A first hit that is longer than the whole budget is shortened to it.
+    auto keep = [&](size_t i) {
+        ReadHit h = all_hits[i];
+        if (h.n_tokens > budget - used_tok && !shorten(h, budget - used_tok)) return false;
+        used_tok += h.n_tokens;
+        if (opts.record_hits && !h.is_history) hit_ids_to_record.push_back(h.item_id);
+        kept.push_back(std::move(h));
+        return true;
+    };
     const size_t max_m = opts.max_items.has_value()
         ? static_cast<size_t>(std::max(0, *opts.max_items))
         : K_sel;
@@ -3027,11 +3036,8 @@ ReadResult Store::read(
         // Without reranker (e.g. write-context retrieval), keep diverse Log-Det coarse order under budget
         for (size_t i = 0; i < K_sel; ++i) {
             if (kept.size() >= max_m) break;
-            const auto & h = all_hits[i];
-            if (used_tok + h.n_tokens > budget && !kept.empty()) continue;
-            kept.push_back(h);
-            used_tok += h.n_tokens;
-            if (opts.record_hits && !h.is_history) hit_ids_to_record.push_back(h.item_id);
+            if (used_tok + all_hits[i].n_tokens > budget && !kept.empty()) continue;
+            keep(i);
         }
     } else if (K_sel > 0 && max_m > 0) {
         // Stage 1: Light Epistemic Gate (clean zero_inject when top-1 rerank confidence is below tau_gate)
@@ -3144,11 +3150,7 @@ ReadResult Store::read(
                 if (best_i < 0) break;
                 const size_t bi = static_cast<size_t>(best_i);
                 used[bi] = 1;
-                kept.push_back(all_hits[bi]);
-                used_tok += all_hits[bi].n_tokens;
-                if (opts.record_hits && !all_hits[bi].is_history) {
-                    hit_ids_to_record.push_back(all_hits[bi].item_id);
-                }
+                if (!keep(bi)) continue;
                 for (size_t k = 0; k < K_sel; ++k) {
                     cov_sem[k] = std::max(cov_sem[k], v_val[bi] * W[bi * K_sel + k]);
                     cov_time[k] = std::max(cov_time[k], v_val[bi] * Kt[bi * K_sel + k]);
@@ -3190,6 +3192,33 @@ ReadResult Store::read(
     res.use_reranker = do_rr;
     res.use_one_hop = do_hop;
     return res;
+}
+
+bool Store::shorten(ReadHit & hit, int32_t max_tokens) const {
+    if (max_tokens <= 0) return false;
+    const std::string whole = hit.text;
+    bool found = false;
+    // Counts characters, because a cut between two tokens can split one.
+    size_t lo = 1;
+    size_t hi = utf8_codepoint_len(whole);
+    while (lo <= hi) {
+        const size_t n = lo + (hi - lo) / 2;
+        std::string part = utf8_slice_codepoints(whole, n);
+        // End at a word where there is one nearby.
+        const size_t space = part.find_last_of(" \n\t");
+        if (space != std::string::npos && space > 0 && part.size() - space < 32) part.resize(space);
+        part += " [...]";
+        const auto size = provider_.tokenize(part).size();
+        if (size <= static_cast<size_t>(max_tokens)) {
+            hit.text = std::move(part);
+            hit.n_tokens = static_cast<int32_t>(size);
+            found = true;
+            lo = n + 1;
+        } else {
+            hi = n - 1;
+        }
+    }
+    return found;
 }
 
 void Store::check_vectors(const std::function<bool()> & abort_check) {

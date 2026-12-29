@@ -654,6 +654,8 @@ private:
     // Compares the vectors of a loaded file with those of the current embedder, once, and embeds all texts again if they
     // come from another one.
     void check_vectors(const std::function<bool()> & abort_check);
+    // Cuts the text of a hit to at most max_tokens and marks the cut. Returns false when not even one character fits.
+    bool shorten(ReadHit & hit, int32_t max_tokens) const;
     void count_events(const char * counter, int64_t n);
 
     // Internal unlocked methods (caller must hold appropriate lock)
