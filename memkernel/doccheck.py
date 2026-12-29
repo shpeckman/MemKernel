@@ -261,7 +261,7 @@ class SourceCheck:
             return "shallow clone, the history is missing"
         if repo.partial:
             return "partial clone, the history has no file contents"
-        if any(entry.startswith("S ") for entry in repo.git("ls-files", "-ctz").split("\0")):
+        if any(e.startswith("S ") and not (self.top / e[2:]).exists() for e in repo.git("ls-files", "-ctz").split("\0")):
             return "sparse checkout, some files are not on disk"
         self._repo, self._head = repo, head
         self._docs = {p for p in repo.git("ls-tree", "-rz", "--name-only", head).split("\0") if p.lower().endswith(".md")}
@@ -351,9 +351,8 @@ class SourceCheck:
         for commit, diff in _commits(log):
             more: Counter[str] = Counter()
             for _, sign, text in _changes(diff, lambda _: True):
-                for n in names:
-                    if n in text:
-                        more[n] += text.count(n) if sign == "+" else -text.count(n)
+                for n in names.intersection(ws := words(text)):
+                    more[n] += ws.count(n) if sign == "+" else -ws.count(n)
             found = {n for n, k in more.items() if k}
             out.update(dict.fromkeys(found, commit))
             names = names - found

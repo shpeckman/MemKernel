@@ -176,6 +176,19 @@ def test_names_the_code_never_had_or_lost_before_are_fine(repo):
     assert not SourceCheck(repo).check(repo / "guide.md").outdated
 
 
+def test_a_longer_word_with_the_name_in_it_does_not_hide_a_removal(repo):
+    code = (repo / "player.cr").read_text()
+    (repo / "player.cr").write_text(code + "def rewind\nend\n")
+    (repo / "guide.md").write_text(DOC + "\nThen `rewind`.\n")
+    _commit(repo, "add rewind")
+    (repo / "player.cr").write_text(code)
+    _commit(repo, "drop rewind")
+    (repo / "guide.md").write_text(DOC + "\nThen `rewind`.\n\nNo rewinding of `rewind_all` tapes.\n")
+    _commit(repo, "write about tapes")
+    (o,) = SourceCheck(repo).check(repo / "guide.md").outdated
+    assert o.name == "rewind" and "drop rewind" in o.why
+
+
 def test_changed_definitions_are_worth_a_look_moved_ones_are_not(repo):
     src = repo / "player.cr"
     src.write_text(src.read_text().replace("def seek_to(time)", "def seek_to(time, exact)"))

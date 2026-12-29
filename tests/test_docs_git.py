@@ -250,3 +250,18 @@ def test_files_left_out_of_a_sparse_checkout_do_not_count_as_removed(tmp_path):
     assert not (root / "lib" / "far.py").exists()
     state = SourceCheck(root).check(root / "guide.md")
     assert state.unknown == "sparse checkout, some files are not on disk" and not state.outdated + state.maybe
+
+
+def test_a_file_that_git_was_told_to_skip_is_read_from_disk(tmp_path):
+    root = _repo(tmp_path / "repo")
+    _git(root, "update-index", "--skip-worktree", "m.py")
+    state = SourceCheck(root).check(root / "guide.md")
+    assert not state.unknown and not state.outdated + state.maybe
+    (root / "local.py").write_text("x = 1\n")
+    _git(root, "add", "local.py")
+    _git(root, "commit", "-qm", "local")
+    _git(root, "update-index", "--no-skip-worktree", "m.py")
+    _git(root, "update-index", "--skip-worktree", "local.py")
+    (root / "m.py").write_text("def new_one():\n    pass\n")
+    state = SourceCheck(root).check(root / "guide.md")
+    assert not state.unknown and [o.name for o in state.outdated] == ["old_one"]
