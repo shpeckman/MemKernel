@@ -6,12 +6,12 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { MemKernelClient } from '../src/client.ts'
+import { MemKernelClient, PROOF_MARKER } from '../src/client.ts'
 import { harness, reply, say, shown, toolCall } from './fixtures.ts'
 
 const python = process.env['MEMKERNEL_PYTHON'] ?? ''
@@ -42,6 +42,7 @@ describe.skipIf(python === '')('with the real service', () => {
   }, 60_000)
 
   it('recalls facts, marks superseded ones, and stores what the user said', async () => {
+    expect(existsSync(join(service.dataDir, PROOF_MARKER))).toBe(true) // so every call below checks the proof first
     const script = [toolCall('read', {}), reply('Noted.')]
     const { agent, model, warnings, unload } = await harness(service, script, { config: { timeoutMs: 20_000 } })
     await say(await agent('a', { cwd: project }), 'My relay port is 7030.')

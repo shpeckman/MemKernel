@@ -1,7 +1,8 @@
 """Local HTTP memory service (`memkernel serve`): one store per project, one process per data directory.
 
 - Loopback only. Every request needs the bearer token from `<data dir>/token`; foreign Host headers and
-  anything sent by a browser are refused (DNS rebinding, CSRF).
+  anything sent by a browser are refused (DNS rebinding, CSRF). Only `/v1/identity` needs no token: it
+  proves to a client that this process knows the token, before the client sends it.
 - Writes are queued per project, committed after a short quiet period and saved atomically. A failed
   commit stays queued and is retried; failures show up in `/v1/health` and `/v1/state`.
 - Trust: `/v1/ingest/turn` takes the user's own words [U] and the assistant's reply [A];
@@ -44,6 +45,8 @@ RETRY_CAP_S = 300.0
 # an LLM that keeps answering with invalid JSON gets three tries.
 MAX_ATTEMPTS = 20
 MAX_BAD_REPLIES = 3
+# Tells clients that share the data directory to ask for `/v1/identity` before they send the token.
+PROOF_MARKER = "proves-identity"
 
 
 class ServiceError(Exception):
@@ -97,6 +100,11 @@ def load_or_create_token(data_dir: Path) -> str:
     elif sys.platform != "win32":
         _restrict_to_user(path)
     return path.read_text(encoding="ascii").strip()
+
+
+def identity_proof(token: str, port: int, nonce: str) -> str:
+    """Answer to `nonce` that only a holder of the token can give. integrations/dsh/src/client.ts computes the same."""
+    return hmac.new(token.encode("ascii"), f"memkernel-identity:{port}:{nonce}".encode("ascii"), "sha256").hexdigest()
 
 
 def lock_data_dir(data_dir: Path):
@@ -188,10 +196,13 @@ class Project:
         ]
 
     def profile(self) -> list[str]:
-        """Lasting facts and rules about the user. [U] only: this text ends up in a system prompt."""
+        """Lasting facts and rules about the user. [U] only: this text ends up in a system prompt.
+
+        Leaves out the style note, which a model writes.
+        """
         rows = [
             it for it in self.session.store.active_items(include_history=False)
-            if it["src"] == "U" and it["owner"] == "user" and it["tier"] in ("core", "durable")
+            if it["src"] == "U" and it["owner"] == "user" and it["tier"] in ("core", "durable") and it["kind"] != "STYLE_FOCUS"
         ]
         rows.sort(key=lambda it: (it["tier"] != "core", -it["item_id"]))
         return [it["text"] for it in rows[:self.cfg.profile_max_user]]
@@ -353,6 +364,7 @@ class MemoryService:
         self.lock_file = lock_data_dir(self.data_dir)
         try:
             self.token = load_or_create_token(self.data_dir)
+            (self.data_dir / PROOF_MARKER).touch(mode=0o600)
             cfg = copy.deepcopy(config)
             # Conversation text must not end up in side files under the current directory.
             cfg.llm.use_cache = False
@@ -481,15 +493,23 @@ def make_server(service: MemoryService, port: int = DEFAULT_PORT) -> ThreadingHT
             self.end_headers()
             self.wfile.write(data)
 
-        def _authorize(self) -> None:
+        def _refuse_foreign(self) -> None:
             port = self.server.server_address[1]
             if self.headers.get("Host", "").lower() not in (f"127.0.0.1:{port}", f"localhost:{port}"):
                 raise ServiceError(403, "bad Host header")
             if any(self.headers.get(h) is not None for h in ("Origin", "Referer", "Sec-Fetch-Site")):
                 raise ServiceError(403, "browser requests are not accepted")
+
+        def _authorize(self) -> None:
             expected = f"Bearer {service.token}".encode("ascii")
             if not hmac.compare_digest(self.headers.get("Authorization", "").encode("utf-8", "replace"), expected):
                 raise ServiceError(401, "missing or wrong token")
+
+        def _identity(self, query: str) -> dict[str, Any]:
+            nonce = query.removeprefix("nonce=")
+            if len(nonce) != 64 or not set(nonce) <= set("0123456789abcdef"):
+                raise ServiceError(400, "nonce must be 64 lowercase hex digits")
+            return {"proof": identity_proof(service.token, self.server.server_address[1], nonce)}
 
         def _body(self) -> dict[str, Any]:
             if self.headers.get_content_type() != "application/json":
@@ -509,6 +529,11 @@ def make_server(service: MemoryService, port: int = DEFAULT_PORT) -> ThreadingHT
 
         def _serve(self, method: str) -> None:
             try:
+                self._refuse_foreign()
+                path, _, query = self.path.partition("?")
+                if method == "GET" and path == "/v1/identity":
+                    self._reply(200, self._identity(query))
+                    return
                 self._authorize()
                 if self.path == "/v1/health":
                     out = service.health()
