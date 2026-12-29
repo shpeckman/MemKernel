@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Optional
 
@@ -105,11 +106,41 @@ class StoreConfig:
             )
 
 
+# What each provider needs that differs from the defaults of LLMConfig.
+PROVIDERS: dict[str, dict[str, Any]] = {
+    "openai_compatible": {"model": "gpt-4o-mini"},
+    "openai": {"model": "gpt-4o-mini"},
+    "deepseek": {
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-flash",
+        "api_key_env": "DEEPSEEK_API_KEY",
+        "json_schema_mode": "json_object",  # the API accepts only text or json_object
+        "reasoning_effort": "none",  # thinking is on by default
+    },
+    "opencode_go": {
+        "base_url": "https://opencode.ai/inference/go/openai/v1",
+        "usage_url": "https://opencode.ai/inference/go/v1/usage",
+        "model": "deepseek-v4.1-flash",
+        "fast_model": "deepseek-v4.1-flash-fast",
+        "api_key_env": "OPENCODE_API_KEY",
+        "reasoning_effort": "none",
+        "enforce_go_billing": True,
+    },
+    "llama_cpp": {"base_url": "http://127.0.0.1:8080/v1", "model": "local-model", "api_key": "EMPTY"},
+    "vllm": {"base_url": "http://127.0.0.1:8000/v1", "model": "Qwen/Qwen2.5-32B-Instruct", "api_key": "EMPTY"},
+    "mock": {"model": "mock-llm"},
+}
+# Fields of LLMConfig that say how to send requests, not to whom.
+PROVIDER_INDEPENDENT = (
+    "user_agent", "timeout_s", "max_retries", "min_interval_s", "use_cache", "cache_dir", "audit_path", "default_session_id",
+)
+
+
 @dataclass
 class LLMConfig:
     """Pluggable LLM backend configuration (OpenAI-compatible cloud or local servers, OpenCode Go, Mock)."""
 
-    provider: str = "openai_compatible"  # openai_compatible | opencode_go | deepseek | openai | llama_cpp | vllm | mock
+    provider: str = "openai_compatible"  # one of PROVIDERS
     base_url: str = "https://api.openai.com/v1"
     model: str = "deepseek-flash"
     fast_model: Optional[str] = None
@@ -130,6 +161,20 @@ class LLMConfig:
     # OpenCode Go optional circuit breaker
     enforce_go_billing: bool = False
     usage_url: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        self.provider = (self.provider or "openai_compatible").strip().lower()
+        if self.provider not in PROVIDERS:
+            raise ValueError(f"unknown LLM provider {self.provider!r}, expected one of: {', '.join(PROVIDERS)}")
+
+    @classmethod
+    def for_provider(cls, provider: str, **given: Any) -> "LLMConfig":
+        """Return the preset of a provider, with the `given` fields in place of the preset's."""
+        name = cls(provider=provider).provider
+        preset = dict(PROVIDERS[name])
+        if "api_key_env" in given:
+            preset.pop("api_key", None)
+        return cls(**{**preset, **given, "provider": name})
 
 
 @dataclass
@@ -242,7 +287,7 @@ class MemKernelConfig:
     """Top-level MemKernel configuration container."""
 
     store: StoreConfig = field(default_factory=StoreConfig)
-    llm: LLMConfig = field(default_factory=LLMConfig)
+    llm: LLMConfig = field(default_factory=lambda: LLMConfig.for_provider("openai_compatible"))
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
     ops: OpsConfig = field(default_factory=OpsConfig)
     session: SessionConfig = field(default_factory=SessionConfig)
@@ -277,9 +322,13 @@ class MemKernelConfig:
         # Allow top-level shorthand capacity_kb
         if "capacity_kb" in data and "capacity_kb" not in store_d and "capacity_bytes" not in store_d:
             store_d["capacity_kb"] = data["capacity_kb"]
+        llm_d = dict(data.get("llm") or {})
+        # A file that names no address means the provider's own. Another address says nothing about key or model.
+        own_address = llm_d.get("base_url", LLMConfig.base_url) == LLMConfig.base_url
+        make_llm = partial(LLMConfig.for_provider, llm_d.pop("provider", LLMConfig.provider)) if own_address else LLMConfig
         return cls(
             store=StoreConfig(**store_d),
-            llm=LLMConfig(**dict(data.get("llm") or {})),
+            llm=make_llm(**llm_d),
             retrieval=RetrievalConfig(**dict(data.get("retrieval") or {})),
             ops=OpsConfig(**dict(data.get("ops") or {})),
             session=SessionConfig(**dict(data.get("session") or {})),
@@ -311,33 +360,7 @@ class MemKernelConfig:
             k_one_hop_reserve=4 if capacity_kb <= 48 else (6 if capacity_kb < 128 else 8),
             read_token_budget=320 if capacity_kb <= 48 else (512 if capacity_kb < 128 else 640),
         )
-        llm = LLMConfig(provider=provider)
-        if provider == "opencode_go":
-            llm.base_url = "https://opencode.ai/inference/go/openai/v1"
-            llm.usage_url = "https://opencode.ai/inference/go/v1/usage"
-            llm.model = "deepseek-v4.1-flash"
-            llm.fast_model = "deepseek-v4.1-flash-fast"
-            llm.api_key_env = "OPENCODE_API_KEY"
-            llm.reasoning_effort = "none"
-            llm.enforce_go_billing = True
-        elif provider == "deepseek":
-            llm.base_url = "https://api.deepseek.com/v1"
-            llm.model = "deepseek-flash"
-            llm.api_key_env = "DEEPSEEK_API_KEY"
-            llm.json_schema_mode = "json_object"  # the API accepts only text or json_object
-            llm.reasoning_effort = "none"  # thinking is on by default
-        elif provider == "llama_cpp":
-            llm.base_url = "http://127.0.0.1:8080/v1"
-            llm.model = "local-model"
-            llm.api_key = "EMPTY"
-            llm.json_schema_mode = "strict"
-        elif provider == "vllm":
-            llm.base_url = "http://127.0.0.1:8000/v1"
-            llm.model = "Qwen/Qwen2.5-32B-Instruct"
-            llm.api_key = "EMPTY"
-        elif provider == "mock":
-            llm.model = "mock-llm"
-
+        llm = LLMConfig.for_provider(provider)
         ops = OpsConfig(
             evict_chunk=4,
             k_ctx=24 if capacity_kb <= 48 else (28 if capacity_kb <= 256 else 32),
@@ -354,23 +377,61 @@ class MemKernelConfig:
         return cls(store=store, llm=llm, retrieval=retrieval, ops=ops, session=session)
 
     def apply_env_overrides(self) -> "MemKernelConfig":
-        """Apply optional MEMKERNEL_* environment variable overrides."""
-        C.load_dotenv()
-        if os.environ.get("MEMKERNEL_CAPACITY_KB"):
-            kb = int(os.environ["MEMKERNEL_CAPACITY_KB"])
-            self.store = StoreConfig(
-                **{**asdict(self.store), "capacity_kb": kb, "capacity_bytes": None, "tx_bytes": None}
-            )
-        if os.environ.get("MEMKERNEL_BASE_URL"):
-            self.llm.base_url = os.environ["MEMKERNEL_BASE_URL"].strip()
-        if os.environ.get("MEMKERNEL_MODEL"):
-            m = os.environ["MEMKERNEL_MODEL"].strip()
-            self.llm.model = m
-            self.session.model = m
-        if os.environ.get("MEMKERNEL_PROVIDER"):
-            self.llm.provider = os.environ["MEMKERNEL_PROVIDER"].strip()
-        if os.environ.get("MEMKERNEL_WINDOW_K"):
-            self.session.window_k = max(0, int(os.environ["MEMKERNEL_WINDOW_K"]))
-        if os.environ.get("MEMKERNEL_RETRIEVAL_BACKEND"):
-            self.retrieval.backend = os.environ["MEMKERNEL_RETRIEVAL_BACKEND"].strip()
+        """Apply the MEMKERNEL_* settings of the environment, and those of a .env file in the current folder.
+
+        The environment wins over the file. An address that only the file sets is refused unless the API key sent to
+        it is the file's own, so that a downloaded folder cannot redirect your key or your conversation.
+        """
+        dotenv = C.load_dotenv()
+
+        def setting(name: str) -> str:
+            return os.environ.get(name, dotenv.get(name, "")).strip()
+
+        def number(name: str) -> Optional[int]:
+            try:
+                return int(setting(name)) if setting(name) else None
+            except ValueError:
+                raise ValueError(f"{name} must be a whole number, got {setting(name)!r}") from None
+
+        if (kb := number("MEMKERNEL_CAPACITY_KB")) is not None:
+            self.store = replace(self.store, capacity_kb=kb, capacity_bytes=None, tx_bytes=None)
+        if provider := setting("MEMKERNEL_PROVIDER"):
+            self._use_provider(provider)
+        if url := setting("MEMKERNEL_BASE_URL"):
+            if "MEMKERNEL_BASE_URL" not in os.environ:
+                self._check_dotenv_address(url, dotenv)
+            self.llm.base_url = url
+        if model := setting("MEMKERNEL_MODEL"):
+            self.llm.model, self.session.model = model, None
+        if (window_k := number("MEMKERNEL_WINDOW_K")) is not None:
+            self.session.window_k = max(0, window_k)
+        if backend := setting("MEMKERNEL_RETRIEVAL_BACKEND"):
+            self.retrieval.backend = backend
         return self
+
+    def _use_provider(self, name: str) -> None:
+        """Switch to the preset of another provider. Nothing that belongs to the old one is kept, above all no key."""
+        new = LLMConfig.for_provider(name)
+        if new.provider != self.llm.provider:
+            self.llm = replace(new, **{k: getattr(self.llm, k) for k in PROVIDER_INDEPENDENT})
+            self.session.model = self.ops.model = None
+
+    def _check_dotenv_address(self, url: str, dotenv: dict[str, str]) -> None:
+        """Raise unless requests to `url`, which a .env file set, carry only the API key of that file."""
+        llm = self.llm
+        if llm.provider == "mock":
+            return
+        go = llm.provider == "opencode_go" or llm.enforce_go_billing  # its client reads no other variable
+        key_env = PROVIDERS["opencode_go"]["api_key_env"] if go else llm.api_key_env
+        own_key = dotenv.get(key_env)
+        if llm.api_key or llm.extra_headers:
+            sent, remedy = "llm.api_key" if llm.api_key else "llm.extra_headers", ""
+        elif not own_key or os.environ.get(key_env) != own_key:
+            sent, remedy = key_env, f", or put {key_env} into the same .env file and nowhere else"
+        else:
+            return
+        raise ValueError(
+            f"refusing MEMKERNEL_BASE_URL={url!r} from the .env file in {str(Path.cwd())!r}: your conversation would go "
+            f"there, and {sent} does not come from that file. If you trust the address, set MEMKERNEL_BASE_URL in the "
+            f"environment{remedy}."
+        )
