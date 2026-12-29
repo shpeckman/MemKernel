@@ -130,7 +130,7 @@ def test_swebench_cl_manager_worker_harness(tmp_path):
 
 
 def test_override_capacity_preserves_other_store_fields():
-    cfg = MemKernelConfig.from_file("configs/benchmark_opencode_go.json")
+    cfg = MemKernelConfig.from_file(ROOT / "configs" / "benchmark_opencode_go.json")
     cfg.store.tau_rel = 0.12
     override_capacity_kb(cfg, None)
     assert cfg.store.capacity_kb == 128 and cfg.store.tau_rel == pytest.approx(0.12)

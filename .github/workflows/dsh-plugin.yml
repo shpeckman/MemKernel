@@ -1,5 +1,5 @@
-# Type check and unit tests of the DeepSeek Harness plugin. The end-to-end check is run by hand:
-# see integrations/dsh/README.md.
+# Type check and unit tests of the DeepSeek Harness plugin. Its test with the real service runs in build.yml.
+# The end-to-end check is run by hand: see integrations/dsh/README.md.
 name: dsh plugin
 
 on:

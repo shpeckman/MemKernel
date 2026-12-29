@@ -123,6 +123,7 @@ If the service is down or slow, dsh works as usual without memory and prints one
 |---|---|
 | `cannot reach MemKernel`, `no MemKernel token` | Start `memkernel serve`. |
 | `did not answer within 8000 ms` | Raise `timeoutMs`. |
+| `is not the MemKernel service of` | Another program uses the port: stop it, or give the service and `port` in the settings another one. After going back to an older service, delete `proves-identity` in the data folder. |
 | `cannot store new memories` | The model from step 3 fails, often because of a missing API key. |
 
 More in the [full guide](https://github.com/flufy3d/MemKernel/blob/main/docs/dsh.md#problems). Questions and bugs: [GitHub issues](https://github.com/flufy3d/MemKernel/issues).
@@ -226,6 +227,8 @@ npm install --include=dev
 npm run typecheck
 npm test
 ```
+
+One test runs the plugin against the real service and is skipped unless `MEMKERNEL_PYTHON` names a Python with NumPy that matches the compiled module of this checkout: `MEMKERNEL_PYTHON=python npm test`.
 
 The end-to-end check runs real dsh and the real service against a fake LLM, in a temporary folder and without API keys. It also needs pnpm and a Python with MemKernel installed:
 

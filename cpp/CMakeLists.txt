@@ -9,6 +9,23 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# Only what include/memkernel.h marks with MK_API is exported. Anything else could be replaced by a
+# function of the same name in the host program (its own sha256_init, for example).
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+
+# Limits the exports of an ELF library to names matching `pattern`: C++ standard library templates
+# stay visible in spite of the settings above.
+function(mk_export_only target pattern)
+    if(UNIX AND NOT APPLE)
+        set(_map "${CMAKE_CURRENT_BINARY_DIR}/${target}.map")
+        file(WRITE "${_map}" "{ global: ${pattern}; local: *; };\n")
+        target_link_options(${target} PRIVATE "LINKER:--version-script=${_map}")
+        set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${_map}")
+    endif()
+endfunction()
+
 get_filename_component(_DEFAULT_LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../llama.cpp" ABSOLUTE)
 set(LLAMA_CPP_DIR "${_DEFAULT_LLAMA_DIR}" CACHE PATH "Path to local llama.cpp fork")
 if(WIN32)
@@ -155,6 +172,7 @@ else()
         INSTALL_RPATH "${MK_RPATH_SELF};${LLAMA_BIN_DIR}"
     )
 endif()
+mk_export_only(memkernel "mk_*")
 set_target_properties(memkernel PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
@@ -163,6 +181,7 @@ set_target_properties(memkernel PROPERTIES
 
 # Pure C11 ABI smoke & concurrency test (verifies include/memkernel.h contains zero C++ types)
 add_executable(test_capi tests/test_capi.c)
+set_target_properties(test_capi PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(test_capi PRIVATE memkernel)
 if(WIN32)
     target_link_libraries(test_capi PRIVATE ws2_32)
@@ -225,6 +244,7 @@ if(MK_BUILD_PYTHON)
             INSTALL_RPATH "${MK_RPATH_SELF};${LLAMA_BIN_DIR}"
         )
     endif()
+    mk_export_only(_native "PyInit__native")
     set(_PY_OUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../memkernel")
     set_target_properties(_native PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY "${_PY_OUT_DIR}"
