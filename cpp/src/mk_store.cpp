@@ -970,6 +970,12 @@ void Store::verify_invariants_unlocked() const {
         if (it.status != static_cast<uint8_t>(ItemStatus::ACTIVE)) {
             throw InvariantError("unknown item status");
         }
+        if (it.item_id != iid) {
+            throw InvariantError("item id does not match its slot");
+        }
+        if (meta_src(it.meta) > ItemSrc::A || it.kind > static_cast<uint8_t>(ItemKind::STYLE_FOCUS)) {
+            throw InvariantError("unknown item source or kind");
+        }
         active_item_flag[iid] = 1;
         if (it.kind == static_cast<uint8_t>(ItemKind::STYLE_FOCUS)) {
             ++style_count;
@@ -1029,14 +1035,20 @@ void Store::verify_invariants_unlocked() const {
         throw InvariantError("name_used exceeds name_arena_bytes");
     }
     std::vector<uint8_t> used_ent_flag(static_cast<size_t>(L.E), 0);
+    uint64_t name_bytes = 0;
     for (int32_t eid = 0; eid < L.E; ++eid) {
-        if ((ents_[eid].flags & kEfUsed) != 0) used_ent_flag[eid] = 1;
+        if ((ents_[eid].flags & kEfUsed) == 0) continue;
+        used_ent_flag[eid] = 1;
+        name_bytes += ents_[eid].name_len;
+    }
+    if (name_bytes > name_used_) {
+        throw InvariantError("entity names overlap");
     }
     for (int32_t eid = 0; eid < L.E; ++eid) {
         if (!used_ent_flag[eid]) continue;
         const auto & e = ents_[eid];
-        if (static_cast<uint64_t>(e.name_off) + static_cast<uint64_t>(e.name_len) > L.name_arena_bytes) {
-            throw InvariantError("entity name slice exceeds arena");
+        if (static_cast<uint64_t>(e.name_off) + static_cast<uint64_t>(e.name_len) > name_used_) {
+            throw InvariantError("entity name slice exceeds the used arena");
         }
         if (e.canonical_id >= static_cast<uint16_t>(L.E) || !used_ent_flag[e.canonical_id]) {
             throw InvariantError("entity canonical_id not active");
@@ -1069,6 +1081,15 @@ void Store::verify_invariants_unlocked() const {
     // 8. Singleton STYLE_FOCUS
     if (style_count > 1) {
         throw InvariantError("multiple STYLE_FOCUS items");
+    }
+    if (style_item_id_ != kNone16 && style_item_id_ >= static_cast<uint16_t>(L.M)) {
+        throw InvariantError("style item id out of range");
+    }
+
+    // Timestamps reach kMaxDay days beyond first_day_, which only moves when the current day would not fit otherwise.
+    const int64_t latest_first_day = std::max<int64_t>(0, static_cast<int64_t>(cur_day_) - kMaxDay);
+    if (cur_day_ < 0 || first_day_ < 0 || first_day_ > latest_first_day) {
+        throw InvariantError("current day out of range");
     }
 }
 

@@ -8,11 +8,12 @@ import sys
 import zipfile
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from memkernel.config import StoreConfig
 from memkernel.embed import CharTokenizer, HashEmbedder
-from memkernel.store import MemKernelStore
+from memkernel.store import NONE16, InvariantError, MemKernelStore
 
 ROOT = Path(__file__).resolve().parent.parent
 GOLDEN = ROOT / "tests" / "golden"  # written by v1.4.0
@@ -111,3 +112,75 @@ def test_no_flipped_bit_changes_a_store_unnoticed(saved: Path):
         else:
             assert st.snapshot_hash() == want, bit
     assert refused > 300
+
+
+def _change(path: Path, change) -> None:
+    """Rewrites a store file after `change(arrays, meta)`, with checksums that fit the new content."""
+    with np.load(path) as d:
+        arrays = {k: d[k].copy() for k in d.files}
+    meta = json.loads(bytes(arrays["meta_json"]))
+    change(arrays, meta)
+    if "meta_json" in arrays:
+        arrays["meta_json"] = np.frombuffer(json.dumps(meta).encode(), np.uint8)
+    np.savez_compressed(path, **arrays)
+
+
+def _set(array: str, field: str, row: int, value: int):
+    def change(a, meta):
+        a[array][field][row] = value
+    return change
+
+
+def _overlap(a, meta):
+    used = np.flatnonzero(a["ents"]["flags"] & 1)
+    a["ents"]["name_off"][used], a["ents"]["name_len"][used] = 0, meta["name_used"]
+
+
+def _repeat_edge(a, meta):
+    a["edges"][np.flatnonzero(a["edges"]["ent_id"] == NONE16)[0]] = a["edges"][0]
+
+
+def _share_page(a, meta):
+    a["items"]["head_page"][1] = a["items"]["head_page"][0]
+
+
+def _lose_page(a, meta):
+    a["pages"][-1, 3] = 1
+
+
+DAMAGE = {
+    "short array": (lambda a, m: a.update(edges=a["edges"][:-3]), RuntimeError, "size mismatch for edges"),
+    "missing array": (lambda a, m: a.pop("idx_vecs"), RuntimeError, "missing required array: idx_vecs"),
+    "missing meta": (lambda a, m: a.pop("meta_json"), RuntimeError, "missing meta_json"),
+    "token count": (_set("items", "n_tokens", 0, 1), InvariantError, "token count mismatch"),
+    "page count": (_set("items", "n_pages", 0, 9), InvariantError, "page/token count mismatch"),
+    "shared page": (_share_page, InvariantError, "shared or cyclic"),
+    "page out of range": (_set("items", "head_page", 0, 60000), InvariantError, "page id out of range"),
+    "lost page": (_lose_page, InvariantError, "orphan"),
+    "item status": (_set("items", "status", 0, 7), InvariantError, "unknown item status"),
+    "item id": (_set("items", "item_id", 0, 5000), InvariantError, "does not match its slot"),
+    "item source": (_set("items", "meta", 0, 3), InvariantError, "unknown item source"),
+    "item kind": (_set("items", "kind", 0, 9), InvariantError, "source or kind"),
+    "index slot": (_set("idx_meta", "item_id", 0, 20), InvariantError, "inactive item"),
+    "index count": (_set("items", "n_index", 0, 0), InvariantError, "n_index mismatch"),
+    "name offset": (_set("ents", "name_off", 0, 10 ** 6), InvariantError, "name slice"),
+    "overlapping names": (_overlap, InvariantError, "names overlap"),
+    "canonical entity": (_set("ents", "canonical_id", 0, 90), InvariantError, "canonical_id"),
+    "entity degree": (_set("ents", "degree", 0, 40), InvariantError, "degree mismatch"),
+    "dangling edge": (_set("edges", "item_id", 0, 20), InvariantError, "dangling edge"),
+    "repeated edge": (_repeat_edge, InvariantError, "duplicate edge"),
+    "used names": (lambda a, m: m.update(name_used=10 ** 6), InvariantError, "name_used"),
+    "style item": (lambda a, m: m.update(style_item_id=5000), InvariantError, "style item id"),
+    "first day": (lambda a, m: m.update(first_day=2 ** 31 - 1), InvariantError, "day out of range"),
+}
+
+
+@pytest.mark.parametrize("what", DAMAGE)
+def test_a_file_with_wrong_content_is_refused(saved: Path, what: str):
+    st = _open(saved)
+    before = st.snapshot_hash()
+    change, error, message = DAMAGE[what]
+    _change(saved, change)
+    with pytest.raises(error, match=message):
+        st.load(saved)
+    assert st.snapshot_hash() == before
