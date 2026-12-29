@@ -5,7 +5,7 @@ from pathlib import Path
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 
-WINDOWS_LIBRARIES = ("llama.dll", "ggml.dll", "ggml-base.dll")  # what cpp/CMakeLists.txt links _native to
+WINDOWS_LIBRARIES = ("llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll")  # needed by every build of _native
 
 
 class CopyNative(build_ext):
@@ -31,7 +31,7 @@ class CopyNative(build_ext):
                 raise SystemExit(
                     f"error: {', '.join(missing)} not found in {built.parent}. An installed copy of {built.name} needs "
                     'the DLLs of llama.cpp beside it: run "pip install -e ." to use this folder itself, install a wheel '
-                    "from the releases page, or copy the DLLs there first."
+                    "from the releases page, or first copy all DLLs from the bin folder of the llama.cpp build there."
                 )
         target = Path(self.get_ext_fullpath(ext.name))
         target.parent.mkdir(parents=True, exist_ok=True)

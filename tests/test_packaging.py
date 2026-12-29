@@ -79,11 +79,12 @@ def test_windows_wheel_holds_the_libraries_of_the_module(source):
     assert binaries == {f"memkernel/{n}" for n in (f"_native{WINDOWS_SUFFIX}", *WINDOWS_DLLS)}
 
 
-def test_windows_wheel_without_the_libraries_is_refused(source):
-    add_binaries(source, f"_native{WINDOWS_SUFFIX}", "ggml.dll")
+@pytest.mark.parametrize("missing", [["llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll"], ["ggml-cpu.dll"]])
+def test_windows_wheel_without_the_libraries_is_refused(source, missing):
+    add_binaries(source, f"_native{WINDOWS_SUFFIX}", *(set(WINDOWS_DLLS) - set(missing)))
     done = build(source, "wheel", SETUPTOOLS_EXT_SUFFIX=WINDOWS_SUFFIX)
     assert done.returncode != 0
-    assert "llama.dll, ggml-base.dll not found" in done.stderr and "pip install -e ." in done.stderr
+    assert f"error: {', '.join(missing)} not found" in done.stderr and "pip install -e ." in done.stderr
     assert list(source.parent.glob("*.whl")) == []
 
 
