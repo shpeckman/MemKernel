@@ -482,6 +482,7 @@ static void test_session_days_and_load(const mk_store_config_t * cfg, const mk_m
     CHECK(mk_session_end_day(session, day + 9) == MK_OK);
     CHECK(day_of_next_turn(session) == day + 9);
     CHECK(mk_session_end_session(session) == MK_OK);
+    CHECK(mk_session_drain(session) == MK_OK); /* the worker may still be finishing the job it answered */
     CHECK(mk_session_pending_queue(session) == 0);
     CHECK(mk_session_write_error_count(session) == 0);
 
