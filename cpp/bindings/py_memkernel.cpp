@@ -927,6 +927,8 @@ NB_MODULE(_native, m) {
         .def_prop_ro("cur_day", [](const PySession & s) { return s.impl->cur_day(); })
         .def_prop_ro("turn_counter", [](const PySession & s) { return s.impl->turn_counter(); })
         .def_prop_ro("turns_since_sleep", [](const PySession & s) { return s.impl->turns_since_sleep(); })
+        .def("recent_turns", [](const PySession & s) { nb::gil_scoped_release rel; return s.impl->recent_turns(); },
+             "Returns the turns of the prompt window plus those still waiting for their commit, oldest first.")
         .def_prop_ro("last_auto_sleep", [](const PySession & s) { nb::gil_scoped_release rel; return s.impl->last_auto_sleep(); })
         .def("set_persona_prompt", [](PySession & s, const std::string & p) { nb::gil_scoped_release rel; s.impl->set_persona_prompt(p); })
         .def("pending_queue_size", [](const PySession & s) { nb::gil_scoped_release rel; return s.impl->pending_queue_size(); })
