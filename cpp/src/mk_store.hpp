@@ -24,6 +24,8 @@ constexpr uint32_t kMinCapacityBytes  = 32 * 1024;
 constexpr uint32_t kTokenBytes        = 3;
 constexpr uint32_t kPageHeaderBytes   = 4;
 constexpr uint32_t kDefaultPageTokens = 16;
+constexpr int32_t  kMaxPageTokens     = 255;     // a page counts its tokens in one byte
+constexpr int32_t  kMaxDim            = 65535;
 constexpr uint32_t kIndexMetaBytes    = 8;
 constexpr uint32_t kItemEntryBytes    = 28;
 constexpr uint32_t kEntEntryBytes     = 14;
@@ -258,6 +260,9 @@ struct ModelProvider {
     std::vector<float> embed_query(const std::string & text, int32_t dim, const std::function<bool()> & abort_check = nullptr) const;
     std::vector<float> embed_names(const std::vector<std::string> & names) const;
     std::vector<float> rerank(const std::string & query, const std::vector<std::string> & docs, const std::string & instruction, const std::function<bool()> & abort_check = nullptr) const;
+
+private:
+    std::vector<float> embed_with_callback(const std::vector<std::string> & texts, bool is_query, int32_t dim, const std::function<bool()> & abort_check) const;
 };
 
 // ================================================================ Read, Profile & Prompt types

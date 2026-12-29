@@ -247,6 +247,12 @@ StoreLayout compute_layout(const StoreConfig & cfg) {
     if (cap < kMinCapacityBytes) {
         throw std::invalid_argument("capacity_bytes below minimum 32 KB (32768 B)");
     }
+    if (cfg.page_tokens < 1 || cfg.page_tokens > kMaxPageTokens) {
+        throw std::invalid_argument("page_tokens must be between 1 and " + std::to_string(kMaxPageTokens));
+    }
+    if (cfg.dim < 1 || cfg.dim > kMaxDim) {
+        throw std::invalid_argument("dim must be between 1 and " + std::to_string(kMaxDim));
+    }
     const uint64_t tx_b = (cfg.tx_bytes == 0) ? default_tx_bytes(cap) : cfg.tx_bytes;
     if (cap <= tx_b) {
         throw std::invalid_argument("capacity_bytes <= tx_bytes");
@@ -300,6 +306,44 @@ StoreLayout compute_layout(const StoreConfig & cfg) {
 }
 
 // ================================================================ ModelProvider
+namespace {
+
+// Returns n rows of dim values each (dim <= 0: as many as the embedder gave). Longer rows are cut and normalized again.
+std::vector<float> checked_rows(std::vector<float> flat, size_t n, int32_t dim, const char * call) {
+    const size_t got = flat.size() / n;
+    const size_t want = dim > 0 ? static_cast<size_t>(dim) : got;
+    if (got == 0 || got * n != flat.size() || got < want) {
+        throw StoreError(
+            std::string(call) + " returned " + std::to_string(flat.size()) + " values for " + std::to_string(n) +
+            " text(s), expected " + std::to_string(want) + " for each"
+        );
+    }
+    if (got == want) return flat;
+    std::vector<float> rows(n * want);
+    for (size_t i = 0; i < n; ++i) {
+        const float * src = &flat[i * got];
+        double n2 = 0.0;
+        for (size_t k = 0; k < want; ++k) n2 += static_cast<double>(src[k]) * static_cast<double>(src[k]);
+        const float inv = n2 > 0.0 ? static_cast<float>(1.0 / std::sqrt(n2)) : 0.0f;
+        for (size_t k = 0; k < want; ++k) rows[i * want + k] = src[k] * inv;
+    }
+    return rows;
+}
+
+}  // namespace
+
+std::vector<float> ModelProvider::embed_with_callback(
+    const std::vector<std::string> & texts,
+    bool is_query,
+    int32_t dim,
+    const std::function<bool()> & abort_check
+) const {
+    if (!pause_gate) return embed_cb(texts, is_query, dim);
+    if (!pause_gate->enter(abort_check)) throw std::runtime_error("MemKernel: aborted by pause_check");
+    struct Leave { GpuPauseGate * g; ~Leave() { g->leave(); } } lv{pause_gate.get()};
+    return embed_cb(texts, is_query, dim);
+}
+
 std::vector<int32_t> ModelProvider::tokenize(const std::string & text) const {
     if (text.empty()) return {};
     if (tokenize_cb) return tokenize_cb(text);
@@ -326,15 +370,10 @@ std::vector<float> ModelProvider::embed_docs(
     const std::function<bool()> & abort_check
 ) const {
     if (texts.empty()) return {};
-    if (embed_cb) {
-        if (pause_gate) {
-            if (!pause_gate->enter(abort_check)) throw std::runtime_error("MemKernel: aborted by pause_check");
-            struct Leave { GpuPauseGate * g; ~Leave() { g->leave(); } } lv{pause_gate.get()};
-            return embed_cb(texts, false, dim);
-        }
-        return embed_cb(texts, false, dim);
+    if (embed_cb) return checked_rows(embed_with_callback(texts, false, dim, abort_check), texts.size(), dim, "embed_docs");
+    if (auto * emb = embedder()) {
+        return checked_rows(emb->embed_docs(texts, dim, pause_gate.get(), abort_check), texts.size(), dim, "embed_docs");
     }
-    if (auto * emb = embedder()) return emb->embed_docs(texts, dim, pause_gate.get(), abort_check);
     throw std::runtime_error("ModelProvider: no embed callback or LlamaEmbedder configured");
 }
 
@@ -343,29 +382,20 @@ std::vector<float> ModelProvider::embed_query(
     int32_t dim,
     const std::function<bool()> & abort_check
 ) const {
-    if (embed_cb) {
-        if (pause_gate) {
-            if (!pause_gate->enter(abort_check)) throw std::runtime_error("MemKernel: aborted by pause_check");
-            struct Leave { GpuPauseGate * g; ~Leave() { g->leave(); } } lv{pause_gate.get()};
-            return embed_cb({text}, true, dim);
-        }
-        return embed_cb({text}, true, dim);
+    if (embed_cb) return checked_rows(embed_with_callback({text}, true, dim, abort_check), 1, dim, "embed_query");
+    if (auto * emb = embedder()) {
+        return checked_rows(emb->embed_query(text, dim, pause_gate.get(), abort_check), 1, dim, "embed_query");
     }
-    if (auto * emb = embedder()) return emb->embed_query(text, dim, pause_gate.get(), abort_check);
     throw std::runtime_error("ModelProvider: no embed callback or LlamaEmbedder configured");
 }
 
 std::vector<float> ModelProvider::embed_names(const std::vector<std::string> & names) const {
     if (names.empty()) return {};
-    if (embed_cb) {
-        if (pause_gate) {
-            if (!pause_gate->enter(nullptr)) throw std::runtime_error("MemKernel: aborted by pause_check");
-            struct Leave { GpuPauseGate * g; ~Leave() { g->leave(); } } lv{pause_gate.get()};
-            return embed_cb(names, false, entity_embed_dim);
-        }
-        return embed_cb(names, false, entity_embed_dim);
+    // Name vectors are only compared with each other, so any length will do.
+    if (embed_cb) return checked_rows(embed_with_callback(names, false, entity_embed_dim, nullptr), names.size(), 0, "embed_names");
+    if (auto * emb = embedder()) {
+        return checked_rows(emb->embed_full(names, false, pause_gate.get(), nullptr), names.size(), 0, "embed_names");
     }
-    if (auto * emb = embedder()) return emb->embed_full(names, false, pause_gate.get(), nullptr);
     throw std::runtime_error("ModelProvider: no embed callback or LlamaEmbedder configured");
 }
 
