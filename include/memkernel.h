@@ -9,10 +9,10 @@
 extern "C" {
 #endif
 
-#define MK_VERSION_MAJOR 1
-#define MK_VERSION_MINOR 4
+#define MK_VERSION_MAJOR 2
+#define MK_VERSION_MINOR 0
 #define MK_VERSION_PATCH 0
-#define MK_VERSION_STRING "1.4.0"
+#define MK_VERSION_STRING "2.0.0"
 
 #if defined(__GNUC__) && __GNUC__ >= 4
 #  define MK_API __attribute__((visibility("default")))

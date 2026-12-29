@@ -1,5 +1,26 @@
 # Changelog
 
+## v2.0.0 — 2026-12-29
+
+### Breaking
+
+- support only Linux x86_64
+
+### Added
+
+- python: read the engine's live window from Python
+
+### Fixed
+
+- packaging: make installs self-contained and check what they ship
+- llm: make the model client strict about streams, costs and caches
+- config: refuse unknown settings and keep .env from steering requests
+- session: commit recent turns on save and keep failed batches
+- store: make every write all-or-nothing and keep old files loading
+- ops: reject unknown memory operations and embed outside the store lock
+- session: keep unstored turns in the prompt, survive close and report failed writes
+- security: check who calls the web UI and prove the service's identity
+
 ## v1.4.0 — 2026-12-28
 
 ### Added
