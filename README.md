@@ -188,24 +188,24 @@ Inspect exact 5-zone allocations for any capacity tier with `memkernel layout`:
 
 ---
 
-## Quickstart (Prebuilt `v1.4.0` Releases or Source Build)
+## Quickstart (Prebuilt `v2.0.0` Releases or Source Build)
 
-### 0. Fast Deploy from GitHub Releases (`v1.4.0` — Zero Compiler Required)
+### 0. Fast Deploy from GitHub Releases (`v2.0.0` — Zero Compiler Required)
 
-**One wheel. No compiler.** Prebuilt binaries for **Linux x86_64** (zero-CUDA universal **CPU AVX2**) are attached to the [`v1.4.0` Release](https://github.com/shpeckman/MemKernel/releases/tag/v1.4.0):
+**One wheel. No compiler.** Prebuilt binaries for **Linux x86_64** (zero-CUDA universal **CPU AVX2**) are attached to the [`v2.0.0` Release](https://github.com/shpeckman/MemKernel/releases/tag/v2.0.0):
 
 ```bash
-# Python 3.12 self-contained wheel for the CPU (zero CUDA / zero LD_LIBRARY_PATH), glibc 2.39+ / Ubuntu 24.04+:
-pip install https://github.com/shpeckman/MemKernel/releases/download/v1.4.0/memkernel-1.4.0-cp312-cp312-linux_x86_64.whl
+# Python 3.12 self-contained wheel for the CPU (zero CUDA / zero LD_LIBRARY_PATH), glibc 2.38+ / Ubuntu 24.04+:
+pip install https://github.com/shpeckman/MemKernel/releases/download/v2.0.0/memkernel-2.0.0-cp312-cp312-manylinux_2_38_x86_64.whl
 
 # Verify install immediately (pure-CPU self-test & code-limit check):
 memkernel layout --kb 32 128 512 1024
 memkernel audit
 ```
 
-For **C/C++/Rust embedding**, download the SDK archive (`memkernel-1.4.0-linux-x86_64-cpu.tar.gz`) from the release page.
+For **C/C++/Rust embedding**, download the SDK archive (`memkernel-2.0.0-linux-x86_64-cpu.tar.gz`) from the release page.
 
-For **RTX GPU acceleration**, build `v1.4.0` from source below: it has no prebuilt CUDA packages. The last ones (CUDA 13.0, SM 86/120, Python 3.12) are in the original project's [`v1.2.1` Release](https://github.com/flufy3d/MemKernel/releases/tag/v1.2.1).
+For **RTX GPU acceleration**, build `v2.0.0` from source below: it has no prebuilt CUDA packages. The last ones (CUDA 13.0, SM 86/120, Python 3.12) are in the original project's [`v1.2.1` Release](https://github.com/flufy3d/MemKernel/releases/tag/v1.2.1).
 
 ---
 

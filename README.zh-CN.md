@@ -111,15 +111,15 @@ RTX 5080 笔记本，WSL2，`Q8_0` 模型：调出 8 条记忆 40.6 毫秒，16 
 预编译包适用于 Linux x86_64 和 Python 3.12，用纯 CPU（需要 AVX2），不用装编译器：
 
 ```bash
-# 需要 glibc 2.39+，即 Ubuntu 24.04+
-pip install https://github.com/shpeckman/MemKernel/releases/download/v1.4.0/memkernel-1.4.0-cp312-cp312-linux_x86_64.whl
+# 需要 glibc 2.38+，例如 Ubuntu 24.04+
+pip install https://github.com/shpeckman/MemKernel/releases/download/v2.0.0/memkernel-2.0.0-cp312-cp312-manylinux_2_38_x86_64.whl
 
 # 验证安装
 memkernel layout --kb 32 128 512 1024
 memkernel audit
 ```
 
-要嵌入 C/C++/Rust 程序，到 [Release 页面](https://github.com/shpeckman/MemKernel/releases/tag/v1.4.0)下载 SDK 包。v1.4.0 没有预编译的 CUDA 包，要用 NVIDIA 显卡加速请从源码编译，或使用原项目的 [v1.2.1 CUDA 包](https://github.com/flufy3d/MemKernel/releases/tag/v1.2.1)。从源码编译需要 [`flufy3d/llama.cpp`](https://github.com/flufy3d/llama.cpp) 分支，步骤见[英文 README](README.md#1-build-from-source-gccclang--cuda--ninja)。
+要嵌入 C/C++/Rust 程序，到 [Release 页面](https://github.com/shpeckman/MemKernel/releases/tag/v2.0.0)下载 SDK 包。v2.0.0 没有预编译的 CUDA 包，要用 NVIDIA 显卡加速请从源码编译，或使用原项目的 [v1.2.1 CUDA 包](https://github.com/flufy3d/MemKernel/releases/tag/v1.2.1)。从源码编译需要 [`flufy3d/llama.cpp`](https://github.com/flufy3d/llama.cpp) 分支，步骤见[英文 README](README.md#1-build-from-source-gccclang--cuda--ninja)。
 
 ### 2. 放好模型
 
