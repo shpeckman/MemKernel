@@ -144,6 +144,16 @@ def test_same_relative_path_in_two_repositories_gets_two_ids(tmp_path):
     assert sorted(d.name for d in docs.files.values()) == ["one/guides/text.md", "two/guides/text.md"]
 
 
+def test_projects_whose_folders_have_the_same_name_are_kept_apart(tmp_path):
+    for place in ("one", "two"):
+        (tmp_path / place / "app").mkdir(parents=True)
+        (tmp_path / place / "app" / "text.md").write_text(CLIPBOARD.replace("paste_cmd", f"{place}_cmd"), encoding="utf-8")
+    docs = _index(tmp_path / "one" / "app", tmp_path / "two" / "app")
+    assert len(docs.files) == 2 and not docs.skipped
+    block = docs.read("Clipboard: Pasting text").block
+    assert "one_cmd" in block and "two_cmd" in block
+
+
 def test_git_ignored_files_stay_out(folder):
     subprocess.run(["git", "init", "-q", str(folder)], check=True)
     (folder / ".gitignore").write_text("private.md\n", encoding="utf-8")

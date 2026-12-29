@@ -81,16 +81,18 @@ class Coverage:
 def coverage(doc: Doc, known: FactFile) -> Coverage:
     """Compare a doc with its up-to-date facts. A name counts as covered by any fact of the same doc."""
     out, facts, texts = Coverage(), [], []
-    for heading, text in doc.sections:
-        got = known.facts.get(doc.section_key(heading, text))
-        if got:
+    for key, (heading, text) in doc.fact_sections().items():
+        got = known.facts.get(key)
+        if got is None:
+            out.unwritten.append(heading or "(introduction)")
+        else:
             facts += got
             texts.append(text)
-        else:
-            out.unwritten.append(heading or "(introduction)")
+    names = dict.fromkeys(s for t in texts for s in literals(t))
+    have = "\n".join(facts)
     out.n_facts = len(facts)
-    out.n_literals = sum(len(literals(t)) for t in texts)
-    out.missing = list(dict.fromkeys(m for t in texts for m in _lacking(t, facts)))
+    out.n_literals = len(names)
+    out.missing = [s for s in names if not mentions(have, s)]
     return out
 
 
@@ -105,16 +107,22 @@ class FactsReport:
 
 
 def write_facts(doc: Doc, llm: Any, cfg: DocsConfig, *, model: Optional[str] = None) -> FactsReport:
-    """Write facts for the sections of `doc` that have none yet, and forget those of text that is gone."""
-    rep, known = FactsReport(), FactFile.load(cfg.facts_dir, doc.id)
-    keys = {doc.section_key(h, t): (h, t) for h, t in doc.sections}
-    before = known.facts
-    known.facts = {k: f for k, f in before.items() if k in keys}
-    new = {k: v for k, v in keys.items() if k not in known.facts}
-    rep.n_sections = len(new)
+    """Write facts for the sections of `doc` that have none yet, and forget those of text that is gone.
+
+    What is finished is kept if this fails. A section whose reply was cut off does not stop the others.
+    """
+    rep, known, stored = FactsReport(), FactFile.of(cfg.facts_dir, doc), FactFile.load(cfg.facts_dir, doc.id)
+    keys = doc.fact_sections()
+    known.facts = {k: f for k, f in known.facts.items() if k in keys}
+    new = [k for k in keys if k not in known.facts]
+    todo = [k for k in keys if k in new or k in known.unfinished]
+    known.unfinished = [k for k in todo if k not in new]
+    cut_off: list[str] = []
+    rep.n_sections = len(todo)
     allowed = {w.lower() for w in words("\n".join([doc.name, doc.title, doc.description, *(t for _, t in doc.sections)]))}
 
-    def ask(heading: str, text: str, more: str = "") -> list[str]:
+    def ask(heading: str, text: str, more: str = "") -> Optional[list[str]]:
+        """Return the facts of the reply, or None if it was cut off."""
         r = llm.chat(
             [{"role": "system", "content": FACTS_SYS},
              {"role": "user", "content": f'File {doc.name}, document "{doc.title}", section "{heading or "introduction"}":\n\n{text}{more}'}],
@@ -123,7 +131,8 @@ def write_facts(doc: Doc, llm: Any, cfg: DocsConfig, *, model: Optional[str] = N
         rep.prompt_tokens += r.prompt_tokens
         rep.completion_tokens += r.completion_tokens
         if r.finish_reason == "length":
-            raise RuntimeError(f"{doc.name}: the facts of section \"{heading}\" were cut off; split the section")
+            cut_off.append(heading or "(introduction)")
+            return None
         facts = []
         for ln in r.content.splitlines():
             fact = C.clean_text(ln.strip().removeprefix("- "))
@@ -133,23 +142,29 @@ def write_facts(doc: Doc, llm: Any, cfg: DocsConfig, *, model: Optional[str] = N
             (rep.dropped if made_up else facts).append(fact)
         return facts
 
-    for key, (heading, text) in new.items():
-        known.facts[key] = ask(heading, text)
-    for _ in range(GAP_ROUNDS):
-        all_facts = [f for fs in known.facts.values() for f in fs]
-        gaps = [(k, *new[k], m) for k in new if (m := _lacking(new[k][1], all_facts))]
-        for key, heading, text, missing in gaps:
-            got = known.facts[key]
-            got += [f for f in ask(heading, text, (
-                "\n\n---\nFacts already written:\n" + "\n".join(got) + "\n\n---\nThese are not covered yet: "
-                + ", ".join(f"`{m}`" for m in missing)
-                + "\nWrite only the additional facts needed to cover them, several per fact where they belong together. "
-                "Skip names that are only made up for an example. Write NONE if nothing is left."
-            )) if f not in got]
-    known.facts = {k: f for k, f in known.facts.items() if f}
-    rep.n_facts = sum(len(known.facts.get(k, [])) for k in new)
-    if known.facts != before:
-        known.save(cfg.facts_dir, doc)
+    try:
+        for key in new:
+            if (got := ask(*keys[key])) is not None:
+                known.facts[key] = got
+                known.unfinished.append(key)
+        for _ in range(GAP_ROUNDS):
+            all_facts = [f for fs in known.facts.values() for f in fs]
+            gaps = [(k, *keys[k], m) for k in known.unfinished if (m := _lacking(keys[k][1], all_facts))]
+            for key, heading, text, missing in gaps:
+                got = known.facts[key]
+                got += [f for f in ask(heading, text, (
+                    "\n\n---\nFacts already written:\n" + "\n".join(got) + "\n\n---\nThese are not covered yet: "
+                    + ", ".join(f"`{m}`" for m in missing)
+                    + "\nWrite only the additional facts needed to cover them, several per fact where they belong together. "
+                    "Skip names that are only made up for an example. Write NONE if nothing is left."
+                )) or () if f not in got]
+        known.unfinished = []
+    finally:
+        rep.n_facts = sum(len(known.facts.get(k, ())) for k in todo)
+        if known != stored:
+            known.save(cfg.facts_dir, doc)
+    if cut_off:
+        raise RuntimeError(f"{doc.name}: the facts of these sections were cut off; split them: {', '.join(dict.fromkeys(cut_off))}")
     return rep
 
 
@@ -471,7 +486,7 @@ def check_folders(roots: Sequence[str], cfg: DocsConfig) -> dict[str, Any]:
                 out["unknown"][str(path)] = state.unknown
             entry: dict[str, Any] = {"file": f"{top.name}/{path.relative_to(top).as_posix()}", **asdict(state)}
             if doc is not None:
-                known = FactFile.load(cfg.facts_dir, doc.id)
+                known = FactFile.of(cfg.facts_dir, doc)
                 notes = {o.name: o.note() for o in state.outdated}
                 if not state.unknown and notes != known.outdated:
                     known.outdated = notes
@@ -485,7 +500,7 @@ def check_folders(roots: Sequence[str], cfg: DocsConfig) -> dict[str, Any]:
 
 def write_folders(roots: Sequence[str], llm: Any, cfg: DocsConfig, *, model: Optional[str] = None,
                   say: Callable[[str], None] = print) -> FactsReport:
-    """Write the missing facts for every indexed doc below `roots`. Finished docs are kept if a later one fails."""
+    """Write the missing facts for every indexed doc below `roots`. Finished sections are kept if another one fails."""
     docs: dict[str, Doc] = {}
     for raw in roots:
         folder = DocsFolder(raw, GIT_SECONDS)

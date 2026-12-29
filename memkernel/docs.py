@@ -36,6 +36,7 @@ DOCS_SYS = (
 )
 PREFIX_SYS = "`<docs>` below holds the user's own documentation, each file under its name. " + _DOCS_RULES
 MAX_INDEX_KB = 4096
+NAME_DIGITS = 3  # of a doc id: these stand for its name, the others for its folder
 FACTS_VERSION = "1"  # change it to have all facts written anew
 MIN_PART_TOKENS = 48  # a smaller rest of the budget is not worth a cut-off part
 GIT_SECONDS = 30.0  # for one git call
@@ -56,7 +57,7 @@ class Line:
 
 @dataclass
 class Doc:
-    """One indexed file. `id` is a hash of repository name and path, so it survives edits."""
+    """One indexed file. `id` stands for its place on disk, so it survives edits."""
 
     id: str
     name: str
@@ -81,6 +82,10 @@ class Doc:
             out.insert(0, Line(f"{head}{tags} {self.description}"))
         return out + [Line(f"{head}#{h} {self.title}: {h}", h) for h in dict.fromkeys(open_headings) if h]
 
+    def fact_sections(self) -> dict[str, tuple[str, str]]:
+        """Return the sections that facts can be written about, by key: all that hold more than headings."""
+        return {self.section_key(h, t): (h, t) for h, t in self.sections if _says_something(t)}
+
     def section_key(self, heading: str, text: str) -> str:
         """Return the hash that ties facts to exactly this text."""
         raw = "\0".join((FACTS_VERSION, self.name, self.title, heading, text))
@@ -91,8 +96,9 @@ class Doc:
 class FactFile:
     """What is known about one doc: facts per section key, and names it uses that left the code."""
 
-    facts: dict[str, list[str]] = field(default_factory=dict)
+    facts: dict[str, list[str]] = field(default_factory=dict)  # empty for a section that states none
     outdated: dict[str, str] = field(default_factory=dict)  # name -> what happened to it
+    unfinished: list[str] = field(default_factory=list)  # keys of sections not yet asked again for what is missing
 
     @staticmethod
     def path(folder: str, doc_id: str) -> Path:
@@ -102,15 +108,28 @@ class FactFile:
     def load(cls, folder: str, doc_id: str) -> "FactFile":
         try:
             data = json.loads(cls.path(folder, doc_id).read_text(encoding="utf-8"))
-            return cls(dict(data["facts"]), dict(data["outdated"]))
-        except (OSError, ValueError, KeyError, TypeError):
+            return cls(dict(data["facts"]), dict(data["outdated"]), list(data.get("unfinished", ())))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return cls()
+
+    @classmethod
+    def of(cls, folder: str, doc: Doc) -> "FactFile":
+        """Return what is known about `doc`. Without facts of its own it gets those of equal sections in a doc of
+        the same name, which was in another folder or was written by an earlier version."""
+        known = cls.load(folder, doc.id)
+        if not known.facts:
+            keys = doc.fact_sections()
+            for path in sorted(Path(folder).expanduser().glob(f"{doc.id[:NAME_DIGITS]}*.json")):
+                other = cls.load(folder, path.stem)
+                known.facts.update((k, f) for k, f in other.facts.items() if k in keys)
+                known.unfinished += [k for k in other.unfinished if k in keys and k not in known.unfinished]
+        return known
 
     def save(self, folder: str, doc: Doc) -> None:
         path = self.path(folder, doc.id)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        data = {"file": doc.name, "facts": self.facts, "outdated": self.outdated}
+        data = {"file": doc.name, "facts": self.facts, "outdated": self.outdated, "unfinished": self.unfinished}
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         tmp.replace(path)
 
@@ -203,6 +222,12 @@ def split_sections(body: str) -> list[tuple[str, str]]:
             parts.append((ln[3:].strip().rstrip("#").strip(), []))
         parts[-1][1].append(ln)
     return [(h, "\n".join(ls).strip()) for h, ls in parts if any(ln.strip() for ln in ls)]
+
+
+def _says_something(text: str) -> bool:
+    """Whether Markdown holds more than headings."""
+    return any(kind != "prose" or (ln.strip() and not (ln[:1] == "#" and ln.lstrip("#")[:1] in ("", " ", "\t")))
+               for ln, kind in mark_code(text))
 
 
 class GitError(RuntimeError):
@@ -348,6 +373,12 @@ def repository(root: Path) -> Path:
     return DocsFolder(root).top
 
 
+def _doc_id(name: str, path: Path) -> str:
+    """Return the id of the doc at `path`. Docs of the same name have ids that start alike."""
+    by_name, by_path = (hashlib.sha256(s.encode("utf-8")).hexdigest() for s in (name, path.as_posix()))
+    return by_name[:NAME_DIGITS] + by_path[: 8 - NAME_DIGITS]
+
+
 def read_doc(path: Path, top: Path) -> tuple[Optional[Doc], str]:
     """Return the doc, or None and the reason why it cannot be indexed."""
     name = f"{top.name}/{path.relative_to(top).as_posix()}"
@@ -362,7 +393,7 @@ def read_doc(path: Path, top: Path) -> tuple[Optional[Doc], str]:
         return None, f"{name}: no {'title' if not title else 'description'}"
     tags = meta.get("tags") or []
     return Doc(
-        hashlib.sha256(name.encode("utf-8")).hexdigest()[:8], name, path, title, description,
+        _doc_id(name, path), name, path, title, description,
         tags.replace(",", " ").split() if isinstance(tags, str) else [C.clean_text(t) for t in tags if t],
         split_sections(body),
     ), ""
@@ -418,7 +449,7 @@ class DocIndex:
             self._scan(found)
             lines = {}
             for d in self.files.values():
-                known = FactFile.load(self.cfg.facts_dir, d.id)
+                known = FactFile.of(self.cfg.facts_dir, d) if self.cfg.facts else FactFile.load(self.cfg.facts_dir, d.id)
                 lines[d.id] = d.lines(known.facts if self.cfg.facts else None)
                 self._outdated[d.id] = known.outdated
             self._prefix = self._render_all()
