@@ -517,6 +517,8 @@ MK_API mk_status_t mk_session_advance_day(mk_session_t * session, int32_t next_d
 MK_API mk_status_t mk_session_sleep_now(mk_session_t * session, bool advance_day_after, bool flush_window);
 MK_API mk_status_t mk_session_end_day(mk_session_t * session, int32_t next_day);
 MK_API mk_status_t mk_session_end_session(mk_session_t * session);
+/* Commits the recent window and pending turns, then writes the store. If the commit fails the file
+ * is still written, the turns stay queued, and the commit error is returned. */
 MK_API mk_status_t mk_session_save(mk_session_t * session, const char * npz_path);
 MK_API mk_status_t mk_session_load(mk_session_t * session, const char * npz_path);
 MK_API mk_status_t mk_session_snapshot_hash(mk_session_t * session, char out_hex[65]);

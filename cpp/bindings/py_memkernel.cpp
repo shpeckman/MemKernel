@@ -291,6 +291,7 @@ NB_MODULE(_native, m) {
     nb::exception<mk::TxBudgetError>(m, "TxBudgetError", exc_store);
     nb::exception<mk::BillingViolationError>(m, "BillingViolationError");
     nb::exception<mk::LLMRequestError>(m, "LLMRequestError");
+    nb::exception<mk::ExtractionFormatError>(m, "ExtractionFormatError", PyExc_ValueError);
 
     // ---- Text primitives
     m.def("clean_text", &mk::clean_text);
@@ -894,6 +895,7 @@ NB_MODULE(_native, m) {
         .def_rw("auto_sleep_min_turns", &mk::SessionConfig::auto_sleep_min_turns)
         .def_rw("auto_sleep_pressure", &mk::SessionConfig::auto_sleep_pressure)
         .def_rw("auto_sleep_idle_seconds", &mk::SessionConfig::auto_sleep_idle_seconds)
+        .def_rw("retry_failed_writes", &mk::SessionConfig::retry_failed_writes)
         .def_rw("session_id", &mk::SessionConfig::session_id);
 
     nb::class_<mk::RecallPackage>(m, "RecallPackage")

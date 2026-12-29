@@ -18,6 +18,9 @@
 
 namespace mk {
 
+// A memory extraction reply that is no valid JSON: nothing of its batch was stored.
+class ExtractionFormatError : public std::runtime_error { using std::runtime_error::runtime_error; };
+
 struct SessionConfig {
     std::string model;
     std::string persona_prompt = kDefaultPersonaPrompt;
@@ -36,6 +39,9 @@ struct SessionConfig {
     double auto_sleep_pressure = 0.85;
     double auto_sleep_idle_seconds = 0.0;
     std::string session_id = "memkernel-session";
+    // Keep a batch whose memory extraction failed and try it again at the next commit, up to
+    // kMaxCommitAttempts times. Off for hosts that retry on their own, such as memkernel serve.
+    bool retry_failed_writes = true;
 };
 
 struct RecallPackage {
@@ -177,7 +183,9 @@ public:
         std::optional<int32_t> max_tokens = std::nullopt
     );
 
-    // Persistence (drains queue before saving to ensure clean consistent snapshot)
+    // Commits the turns of the window and every pending batch, then writes the store. The prompt
+    // window is kept. When the commit fails the file is still written, the turns stay queued for
+    // the next commit, and the commit error is rethrown afterwards.
     void save(const std::string & npz_path);
     void load(const std::string & npz_path);
 
@@ -189,6 +197,7 @@ private:
         END_DAY,
         INGEST_SUBAGENT_REPORT,
         FLUSH,
+        COMMIT_FOR_SAVE,
     };
 
     struct Job {
@@ -237,6 +246,8 @@ private:
     SleepResult exec_end_day(std::optional<int32_t> next_day);
     ToolIngestResult exec_ingest_subagent(const std::string & task, const std::string & report, std::optional<int32_t> day);
     void flush_pending_worker(bool force, bool clear_window = false);
+    void move_window_to_pending();
+    void set_day_worker(std::optional<int32_t> next_day);
     bool should_auto_sleep_worker() const;
     void maybe_auto_sleep_worker();
     void push_turn_worker(const Turn & t, uint64_t live_seq);
@@ -279,6 +290,9 @@ private:
     std::vector<uint64_t> pending_seqs_;
     std::vector<Turn> prev_flushed_;
     std::vector<std::string> recent_user_notes_;
+    static constexpr int32_t kMaxCommitAttempts = 3;
+    int32_t commit_failures_ = 0;  // consecutive failed commits of the batch at the head of pending_flush_
+    size_t retry_at_ = 0;          // pending size from which a turn may try that batch again
 
     // Background worker FIFO queue
     mutable std::mutex q_mu_;

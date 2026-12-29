@@ -42,6 +42,7 @@ mk_status_t translate_exception(const std::exception & e) {
     set_error(e.what());
     if (dynamic_cast<const mk::BillingViolationError *>(&e)) return MK_ERR_BILLING;
     if (dynamic_cast<const mk::LLMRequestError *>(&e))       return MK_ERR_LLM;
+    if (dynamic_cast<const mk::ExtractionFormatError *>(&e)) return MK_ERR_LLM;
     if (dynamic_cast<const mk::InvariantError *>(&e))        return MK_ERR_INVARIANT;
     if (dynamic_cast<const mk::SourceLockError *>(&e))       return MK_ERR_SOURCE_LOCK;
     if (dynamic_cast<const mk::WriteRejectedError *>(&e))    return MK_ERR_WRITE_REJECTED;

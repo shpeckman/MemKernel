@@ -331,6 +331,7 @@ class SessionConfig:
     auto_sleep_min_turns: int = 40
     auto_sleep_pressure: float = 0.85
     auto_sleep_idle_seconds: float = 0.0
+    retry_failed_writes: bool = True  # try a batch whose extraction failed again at the next commit, up to 3 times
     auto_sleep_async: bool = _unused(False)
     # Baseline arm parameters (for lru_rag comparison)
     lru_top_k: int = 8
