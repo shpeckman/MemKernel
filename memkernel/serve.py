@@ -1,7 +1,8 @@
 """Local HTTP memory service (`memkernel serve`): one store per project, one process per data directory.
 
 - Loopback only. Every request needs the bearer token from `<data dir>/token`; foreign Host headers and
-  anything sent by a browser are refused (DNS rebinding, CSRF).
+  anything sent by a browser are refused (DNS rebinding, CSRF). Only `/v1/identity` needs no token: it
+  proves to a client that this process knows the token, before the client sends it.
 - Writes are queued per project, committed after a short quiet period and saved atomically. A failed
   commit stays queued and is retried; failures show up in `/v1/health` and `/v1/state`.
 - Trust: `/v1/ingest/turn` takes the user's own words [U] and the assistant's reply [A];
@@ -23,7 +24,7 @@ import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
@@ -31,10 +32,10 @@ from . import common as C
 from .config import MemKernelConfig
 from .embed import build_retrieval_stack
 from .llm import build_llm_client
+from .localhttp import MAX_BODY, LocalHandler, ServiceError
 from .session import MemKernelSession
 
 DEFAULT_PORT = 8849
-MAX_BODY = 1024 * 1024
 MAX_TEXT = 64 * 1024
 MAX_QUERY = 2000
 MAX_QUEUE = 200
@@ -44,12 +45,8 @@ RETRY_CAP_S = 300.0
 # an LLM that keeps answering with invalid JSON gets three tries.
 MAX_ATTEMPTS = 20
 MAX_BAD_REPLIES = 3
-
-
-class ServiceError(Exception):
-    def __init__(self, status: int, message: str):
-        super().__init__(message)
-        self.status = status
+# Tells clients that share the data directory to ask for `/v1/identity` before they send the token.
+PROOF_MARKER = "proves-identity"
 
 
 # ================================================================== Data directory, token & lock
@@ -97,6 +94,11 @@ def load_or_create_token(data_dir: Path) -> str:
     elif sys.platform != "win32":
         _restrict_to_user(path)
     return path.read_text(encoding="ascii").strip()
+
+
+def identity_proof(token: str, port: int, nonce: str) -> str:
+    """Answer to `nonce` that only a holder of the token can give. integrations/dsh/src/client.ts computes the same."""
+    return hmac.new(token.encode("ascii"), f"memkernel-identity:{port}:{nonce}".encode("ascii"), "sha256").hexdigest()
 
 
 def lock_data_dir(data_dir: Path):
@@ -188,10 +190,13 @@ class Project:
         ]
 
     def profile(self) -> list[str]:
-        """Lasting facts and rules about the user. [U] only: this text ends up in a system prompt."""
+        """Lasting facts and rules about the user. [U] only: this text ends up in a system prompt.
+
+        Leaves out the style note, which a model writes.
+        """
         rows = [
             it for it in self.session.store.active_items(include_history=False)
-            if it["src"] == "U" and it["owner"] == "user" and it["tier"] in ("core", "durable")
+            if it["src"] == "U" and it["owner"] == "user" and it["tier"] in ("core", "durable") and it["kind"] != "STYLE_FOCUS"
         ]
         rows.sort(key=lambda it: (it["tier"] != "core", -it["item_id"]))
         return [it["text"] for it in rows[:self.cfg.profile_max_user]]
@@ -353,6 +358,7 @@ class MemoryService:
         self.lock_file = lock_data_dir(self.data_dir)
         try:
             self.token = load_or_create_token(self.data_dir)
+            (self.data_dir / PROOF_MARKER).touch(mode=0o600)
             cfg = copy.deepcopy(config)
             # Conversation text must not end up in side files under the current directory.
             cfg.llm.use_cache = False
@@ -465,65 +471,47 @@ class _Server(ThreadingHTTPServer):
 
 
 def make_server(service: MemoryService, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
-    class Handler(BaseHTTPRequestHandler):
-        timeout = 15
-        server_version = "memkernel"
-        sys_version = ""
-
-        def log_message(self, fmt, *args):
-            pass
-
-        def _reply(self, status: int, obj: dict[str, Any]) -> None:
-            data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        def _authorize(self) -> None:
+    class Handler(LocalHandler):
+        def _refuse_foreign(self) -> None:
             port = self.server.server_address[1]
             if self.headers.get("Host", "").lower() not in (f"127.0.0.1:{port}", f"localhost:{port}"):
                 raise ServiceError(403, "bad Host header")
             if any(self.headers.get(h) is not None for h in ("Origin", "Referer", "Sec-Fetch-Site")):
                 raise ServiceError(403, "browser requests are not accepted")
+
+        def _authorize(self) -> None:
             expected = f"Bearer {service.token}".encode("ascii")
             if not hmac.compare_digest(self.headers.get("Authorization", "").encode("utf-8", "replace"), expected):
                 raise ServiceError(401, "missing or wrong token")
 
-        def _body(self) -> dict[str, Any]:
-            if self.headers.get_content_type() != "application/json":
-                raise ServiceError(415, "Content-Type must be application/json")
-            length = self.headers.get("Content-Length", "")
-            if not (length.isascii() and length.isdigit()):
-                raise ServiceError(411, "Content-Length is required")
-            if int(length) > MAX_BODY:
-                raise ServiceError(413, f"body is larger than {MAX_BODY} bytes")
-            try:
-                body = json.loads(self.rfile.read(int(length)).decode("utf-8"))
-            except (ValueError, RecursionError):
-                raise ServiceError(400, "body is not valid JSON") from None
-            if not isinstance(body, dict):
-                raise ServiceError(400, "body must be a JSON object")
-            return body
+        def _identity(self, query: str) -> dict[str, Any]:
+            nonce = query.removeprefix("nonce=")
+            if len(nonce) != 64 or not set(nonce) <= set("0123456789abcdef"):
+                raise ServiceError(400, "nonce must be 64 lowercase hex digits")
+            return {"proof": identity_proof(service.token, self.server.server_address[1], nonce)}
 
         def _serve(self, method: str) -> None:
             try:
+                self._refuse_foreign()
+                path, _, query = self.path.partition("?")
+                if method == "GET" and path == "/v1/identity":
+                    self.send_json(200, self._identity(query))
+                    return
                 self._authorize()
                 if self.path == "/v1/health":
                     out = service.health()
                 elif method == "POST":
-                    out = service.handle(self.path, self._body())
+                    out = service.handle(self.path, self.read_json())
                 else:
                     raise ServiceError(405, "use POST")
-                self._reply(200, out)
+                self.send_json(200, out)
             except ServiceError as e:
-                self._reply(e.status, {"error": str(e)})
+                self.send_json(e.status, {"error": str(e)})
             except OSError:
                 pass  # the client went away
             except Exception as e:
                 C.log(f"request failed: {self.path.split('?')[0]!r} ({type(e).__name__})")
-                self._reply(500, {"error": f"internal error ({type(e).__name__})"})
+                self.send_json(500, {"error": f"internal error ({type(e).__name__})"})
 
         def do_GET(self):
             self._serve("GET")

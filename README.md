@@ -64,7 +64,7 @@ Long-context windows (1M+ tokens) with periodic 85% auto-compaction suffer from 
 - **Configurable Physical Byte Budget (KB → MB+)**: strict 5-zone fixed-byte layout verified by **8 physical invariants** on every state transition and atomic **Tx snapshot/rollback**. **128 KB is the default, not the ceiling** — the same kernel scales from 32 KB to 4 MB without changing a single line of retrieval logic (`headroom by design`).
 - **Unified Ring-0 Mathematical Engine (v0.5)** ([`docs/v05_ring0_math.md`](docs/v05_ring0_math.md)):
   - **Log-Det Read / Evict Duality**: forward incremental Woodbury / Gram-Schmidt Log-Det coarse retrieval with query-conditioned entity diffusion, paired with its exact Leave-One-Out leverage dual ($\psi_i = \Delta_i / b_i$) and shadow price $\lambda_B$ for rate-distortion eviction.
-  - **Normalized Facility Location Gate & 1-Step Max Bridge**: Stage-1 light epistemic zero-inject gate ($\max_i r_i < \tau_{\text{gate}}$) followed by Stage-2 submodular semantic + entity + temporal coverage maximization under strict token budgets.
+  - **Normalized Facility Location Gate & 1-Step Max Bridge**: Stage-1 light epistemic zero-inject gate ($\max_i r_i < \tau_{\text{gate}}$) followed by Stage-2 submodular semantic + entity + temporal coverage maximization under strict token budgets. The gate needs the reranker: with `retrieval.rerank_enabled` off, the default for the `openai_api` backend, the best matches are added to the prompt even if none fits the question.
   - **Calendar-Anchor Provenance & Partial-Omission Residual Audit**: preserves resolved relative dates anchored within $\pm 5$ years of source context while strictly blocking fabricated ports, paths, and error codes; triggers zero-foreground-latency background audit only when $|Y_t|>0$ and capacity slack $\lambda_B=0$.
 - **Hardware-Enforced Trust Ring (`U > T > A`)**: user-asserted rules (`U`) can **never** be overwritten or merged by untrusted tool/CI/subagent outputs (`T`) or assistant chatter (`A`).
 - **Native Windows + Linux First-Class C++ Core (`memkernel.dll` / `libmemkernel.so`) + `llama.cpp` Inference**:
@@ -81,7 +81,7 @@ flowchart LR
     U["User / Coding Turn"] --> R["Ring-0 Coarse Read\n(Log-Det + Graph Diffusion + Lock-Free BM25)"]
     R --> G["0-Decode Reranker + Facility Location Gate\n(Qwen3-0.6B · Stage-1 Epistemic + Stage-2 Submodular)"]
     G -->|"Pass Gate (chronological)"| P["Prompt Assembler (~1.2–1.6K tok/turn)"]
-    G -->|"Max Score < tau_gate"| Z["Zero-Inject (No Fabrication)"]
+    G -->|"Max Score < tau_gate (reranker on)"| Z["Zero-Inject (No Fabrication)"]
     Z --> P
     K["3-Section <profile> (Pure CPU)"] --> P
     W["Sliding Window (window_k turns)"] --> P
@@ -420,6 +420,8 @@ memkernel ui --config configs/default_128kb.json --port 8847
 python scripts/bench_realtime.py --precision q8_0 --device gpu
 python scripts/bench_inference.py
 ```
+
+`memkernel ui` answers only requests from this computer. To open it from another one, forward the port with `ssh -L 8847:127.0.0.1:8847 HOST`. With `--host 0.0.0.0` it listens on the network without encryption and prints an address with a new token at every start; requests without that token are refused.
 
 #### Answer from your Markdown docs
 

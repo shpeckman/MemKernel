@@ -11,7 +11,7 @@ Branch: `feat/v05-ring0-math` (isolated git worktree `D:/Projects/MemKernel-v05`
    - Ephemeral in-RAM `item_text_` (the text and words of each item) prepared before a write takes the lock and stored under `WriteGuard`, keeping concurrent `ReadGuard` readers lock-free with **0 detokenize calls on read** (`1.074 ms/query` incl. Python mock callbacks; `< 0.2 ms` pure C++).
 
 2. **Post-Rerank Selection (`cpp/src/mk_store.cpp`) — Stage-1 Light Epistemic Gate + Stage-2 Normalized Facility Location & 1-Step Max Bridge**:
-   - Stage 1: Clean `zero_inject` when $\max_i r_i < \tau_{\text{gate}}$ (`0.10`).
+   - Stage 1: Clean `zero_inject` when $\max_i r_i < \tau_{\text{gate}}$ (`0.10`). Both stages score with the reranker; without one there is no gate, and the coarse hits are used in order until the token budget is full.
    - Stage 2: 1-step Max borrowing from high-confidence seeds ($r_i \ge 0.40$) along rare canonical entities & temporal proximity, followed by cost-aware greedy maximization of the density-normalized semantic + entity + temporal Facility Location submodular objective under `B=640, M=14`.
 
 3. **Rate-Distortion Eviction (`cpp/src/mk_store.cpp`) — Exact Mathematical Dual of Log-Det Read**:

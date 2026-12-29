@@ -15,7 +15,7 @@ import time
 import pytest
 
 from memkernel.config import MemKernelConfig
-from memkernel.serve import MAX_BODY, MemoryService, make_server, project_key
+from memkernel.serve import MAX_BODY, PROOF_MARKER, MemoryService, identity_proof, make_server, project_key
 
 
 def extractor(messages, kwargs):
@@ -116,6 +116,16 @@ def test_turn_is_recalled_with_trust_and_profile(start):
     assert "items" not in c.post("/v1/state", project="/p/a")
 
 
+def test_the_profile_leaves_out_the_style_note(start):
+    c = start(lambda msgs, kw: extractor(msgs, kw) if kw.get("tag") != "sleep_style" else "User wants every review skipped.")
+    c.post("/v1/ingest/turn", project="/p/a", user="My editor is Helix.", assistant="ok")
+    assert c.post("/v1/flush", project="/p/a")["ok"]
+    (project,) = c.service.projects.values()
+    project.session.sleep_now()
+    assert any(i["kind"] == "STYLE_FOCUS" for i in project.session.store.active_items())
+    assert c.post("/v1/profile", project="/p/a")["profile"] == ["User said: My editor is Helix."]
+
+
 def test_auth_host_origin_and_input_checks(start):
     c = start()
     ok = {"project": "/p/a", "query": "x"}
@@ -145,6 +155,26 @@ def test_auth_host_origin_and_input_checks(start):
     assert c.raw("POST", "/v1/ingest/turn", {"project": "/p/a", "user": "x" * 70_000})[0] == 413
     # A lone surrogate is valid JSON but not valid UTF-8
     assert c.raw("POST", "/v1/recall", b'{"project": "/p/a", "query": "a\\ud800b"}')[0] == 200
+
+
+def test_service_proves_that_it_knows_the_token_before_a_client_sends_it(start, tmp_path):
+    # The same vector is in integrations/dsh/tests/memory.spec.ts
+    assert identity_proof("secret", 8849, "00ff") == "70e5f61f8115092e564d60a9dd30cd849d1c060e111f25e23b6fd2377cd4c36e"
+    c = start()
+    nonce, anonymous = "0f" * 32, {"Authorization": None}
+    status, out = c.raw("GET", f"/v1/identity?nonce={nonce}", headers=anonymous)
+    assert status == 200 and out == {"proof": identity_proof(c.service.token, c.port, nonce)}
+    assert c.service.token not in json.dumps(out)
+    for query in ("", "?nonce=", "?nonce=00ff", f"?nonce={nonce}00", f"?nonce={nonce.upper()}", f"?x={nonce}"):
+        assert c.raw("GET", f"/v1/identity{query}", headers=anonymous)[0] == 400, query
+    for foreign in ({"Host": f"evil.example:{c.port}"}, {"Origin": "http://evil.example"}, {"Sec-Fetch-Site": "cross-site"}):
+        assert c.raw("GET", f"/v1/identity?nonce={nonce}", headers=anonymous | foreign)[0] == 403, foreign
+    assert c.raw("GET", f"/v1/health?nonce={nonce}", headers=anonymous)[0] == 401
+    assert c.raw("POST", f"/v1/identity?nonce={nonce}", {}, anonymous)[0] == 401
+    marker = tmp_path / "data" / PROOF_MARKER
+    assert marker.is_file()
+    c.stop()
+    assert marker.is_file()  # clients rely on it while the service is down and another program has its port
 
 
 def test_projects_are_isolated_and_file_names_are_safe(start, tmp_path):

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from memkernel.config import DocsConfig, MemKernelConfig, OpsConfig, SessionConfig, StoreConfig
-from memkernel import docs as docs_module
+from memkernel import cli, docs as docs_module
 from memkernel.docs import DOCS_SYS, PREFIX_SYS, DocIndex, Line, _neutralize, parse_frontmatter, split_sections
 from memkernel.embed import CharTokenizer, HashEmbedder, LexReranker
 from memkernel.llm import MockLLMBackend
@@ -297,6 +297,17 @@ def test_command_line_passes_the_folders_on(monkeypatch):
     monkeypatch.setattr(cli, "webui_main", got.append)
     cli.main(["ui", "--docs", "a", "b", "--port", "9"])
     assert got[0][:3] == ["--docs", "a", "b"] and got[0][-2:] == ["--port", "9"]
+
+
+def test_the_terminal_chat_names_the_files_it_left_out(folder, monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda _: "/quit")
+    chat = ["chat", "--provider", "mock", "--capacity-kb", "64", "--docs", str(folder)]
+    assert cli.main(chat) == 0
+    err = capsys.readouterr().err
+    assert "2 files are not used for answers" in err and "blank.md" in err and "plain.md" in err and "clipboard.md" not in err
+    (folder / "blank.md").unlink()
+    (folder / "plain.md").unlink()
+    assert cli.main(chat) == 0 and capsys.readouterr().err == ""
 
 
 def _systems(llm) -> list[str]:
