@@ -63,6 +63,7 @@ struct ToolIngestResult {
     std::vector<uint16_t> chunk_ids;
     std::vector<uint16_t> fact_ids;
     int32_t fabricated_rejected = 0;
+    int32_t writes_refused = 0;  // texts the store had no room for
 };
 
 struct MicroBatchResult {
@@ -75,6 +76,7 @@ struct MicroBatchResult {
     int32_t targets_unresolved = 0;   // SUPERSEDE/MERGE ops that named no usable item and became ADD
     int32_t conflicts_resolved = 0;   // stored facts retired or trimmed by the conflict check
     int32_t replacements_refused = 0; // SUPERSEDE targets the conflict check kept, because both facts hold
+    int32_t writes_refused = 0;       // texts the store had no room for; the facts they would replace stay
     bool parse_ok = true;
 };
 

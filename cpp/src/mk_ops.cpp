@@ -895,6 +895,19 @@ std::pair<bool, std::vector<std::string>> check_hard_literal_provenance(
     return {missing.empty(), std::move(missing)};
 }
 
+// Runs one write of a batch and returns its result. A write that the store refuses is counted and stores nothing, so that
+// the other writes of the batch still happen.
+template <typename Write>
+auto write_or_count(Store & store, int32_t & refused, Write && write) -> decltype(write()) {
+    try {
+        return write();
+    } catch (const WriteRejectedError &) {
+        refused += 1;
+        store.count_event("writes_refused");
+        return decltype(write()){};
+    }
+}
+
 // ================================================================ ToolChannelIngestor
 ToolChannelIngestor::ToolChannelIngestor(std::shared_ptr<LLMClient> llm, const OpsConfig & cfg)
     : llm_(std::move(llm)), cfg_(cfg) {}
@@ -982,17 +995,19 @@ ToolIngestResult ToolChannelIngestor::ingest(
                 }
                 if (ents.empty()) ents.push_back("tool");
 
-                uint16_t iid = store.write_item(
-                    fact, ItemKind::FACT, ItemSrc::T, ItemOwner::TOOL, ItemTier::DURABLE,
-                    ents, parent_ev
-                );
-                if (iid != kNone16) res.fact_ids.push_back(iid);
+                const auto iid = write_or_count(store, res.writes_refused, [&]() -> std::optional<uint16_t> {
+                    return store.write_item(
+                        fact, ItemKind::FACT, ItemSrc::T, ItemOwner::TOOL, ItemTier::DURABLE,
+                        ents, parent_ev
+                    );
+                });
+                if (iid && *iid != kNone16) res.fact_ids.push_back(*iid);
             }
         }
     }
 
     if (res.fact_ids.empty() && cfg_.tool_fallback_raw) {
-        res.chunk_ids = store.write_tool_output(tool_text, ev_label);
+        res.chunk_ids = write_or_count(store, res.writes_refused, [&]() { return store.write_tool_output(tool_text, ev_label); });
     }
     return res;
 }
@@ -1024,6 +1039,7 @@ MicroBatchResult MicroBatchUpdater::process(
             res.per_turn_ids[idx].insert(res.per_turn_ids[idx].end(), tr.chunk_ids.begin(), tr.chunk_ids.end());
             res.per_turn_ids[idx].insert(res.per_turn_ids[idx].end(), tr.fact_ids.begin(), tr.fact_ids.end());
             res.fabricated_rejected += tr.fabricated_rejected;
+            res.writes_refused += tr.writes_refused;
         }
     }
 
@@ -1188,14 +1204,16 @@ MicroBatchResult MicroBatchUpdater::process(
                     } else if (!raw_u.empty()) {
                         store.advance_day(turns[t_indices[0]].day);
                         // A replacement keeps its tier, so the current value stays in the profile.
-                        uint16_t iid = store.write_item(
-                            utf8_slice_codepoints(raw_u, 300), ItemKind::EPISODIC, ItemSrc::U, owner,
-                            target_ids.empty() ? ItemTier::EVENT : tier, ents
-                        );
-                        if (iid != kNone16) {
-                            for (size_t ti : t_indices) res.per_turn_ids[ti].push_back(iid);
+                        const auto iid = write_or_count(store, res.writes_refused, [&]() -> std::optional<uint16_t> {
+                            return store.write_item(
+                                utf8_slice_codepoints(raw_u, 300), ItemKind::EPISODIC, ItemSrc::U, owner,
+                                target_ids.empty() ? ItemTier::EVENT : tier, ents
+                            );
+                        });
+                        if (iid && *iid != kNone16) {
+                            for (size_t ti : t_indices) res.per_turn_ids[ti].push_back(*iid);
                             raw_turns[t_indices[0]] = new_facts.size();
-                            new_facts.push_back({iid, t_indices[0], src, store.read_item_text(iid), target_ids, true});
+                            new_facts.push_back({*iid, t_indices[0], src, store.read_item_text(*iid), target_ids, true});
                         }
                     }
                 }
@@ -1228,6 +1246,9 @@ MicroBatchResult MicroBatchUpdater::process(
             }
         } catch (const SourceLockError &) {
             res.lock_blocked += 1;
+        } catch (const WriteRejectedError &) {
+            res.writes_refused += 1;
+            store.count_event("writes_refused");
         }
     }
 
@@ -1379,12 +1400,14 @@ MicroBatchResult MicroBatchUpdater::process(
                             if (!ok) { res.fabricated_rejected += 1; continue; }
                         }
                         store.advance_day(turns[ti].day);
-                        uint16_t iid = store.write_item(fact, ItemKind::FACT, src, owner, tier, ents);
-                        if (iid != kNone16) {
+                        const auto iid = write_or_count(store, res.writes_refused, [&]() -> std::optional<uint16_t> {
+                            return store.write_item(fact, ItemKind::FACT, src, owner, tier, ents);
+                        });
+                        if (iid && *iid != kNone16) {
                             res.n_ops += 1;
                             res.audit_ops_added += 1;
-                            res.per_turn_ids[ti].push_back(iid);
-                            new_facts.push_back({iid, ti, src, store.read_item_text(iid), {}});
+                            res.per_turn_ids[ti].push_back(*iid);
+                            new_facts.push_back({*iid, ti, src, store.read_item_text(*iid), {}});
                         }
                     }
                 }

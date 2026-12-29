@@ -135,6 +135,7 @@ class ToolChannelIngestor:
             "chunk_ids": [int(i) for i in r.chunk_ids],
             "fact_ids": [int(i) for i in r.fact_ids],
             "fabricated_rejected": int(r.fabricated_rejected),
+            "writes_refused": int(r.writes_refused),
         }
 
 
@@ -172,6 +173,7 @@ class MicroBatchUpdater:
             "targets_unresolved": int(r.targets_unresolved),
             "conflicts_resolved": int(r.conflicts_resolved),
             "replacements_refused": int(r.replacements_refused),
+            "writes_refused": int(r.writes_refused),
             "parse_ok": bool(r.parse_ok),
         }
 
