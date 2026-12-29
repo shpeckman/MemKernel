@@ -494,9 +494,12 @@ class MemKernelConfig:
 
         The environment wins over the file. An address that only the file sets is refused unless the API key sent to
         it is the file's own, so that a downloaded folder cannot get your key. With a key of its own such a file can
-        still choose where your conversation goes.
+        still choose where your conversation goes. A provider that only the file names replaces nothing but the
+        default one: it is ignored with a warning, as is its model, if a config or an argument chose another.
         """
         dotenv = C.load_dotenv()
+        if "MEMKERNEL_PROVIDER" not in os.environ:
+            self._drop_dotenv_provider(dotenv)
 
         def setting(name: str) -> str:
             return os.environ.get(name, dotenv.get(name, "")).strip()
@@ -522,6 +525,16 @@ class MemKernelConfig:
         if backend := setting("MEMKERNEL_RETRIEVAL_BACKEND"):
             self.retrieval.backend = backend
         return self
+
+    def _drop_dotenv_provider(self, dotenv: dict[str, str]) -> None:
+        """Remove the provider and its model from the settings of a .env file if the config already chose another one."""
+        name = dotenv.get("MEMKERNEL_PROVIDER", "").strip().lower()
+        chosen = (self.llm.provider, self.llm.base_url) != (LLMConfig.provider, LLMConfig.base_url)
+        if chosen and name not in ("", self.llm.provider):
+            dropped = [n for n in ("MEMKERNEL_PROVIDER", "MEMKERNEL_MODEL") if dotenv.pop(n, None) and n not in os.environ]
+            warnings.warn(f"ignoring {' and '.join(dropped)} from the .env file in {str(Path.cwd())!r}: where requests go "
+                          f"was chosen already (provider {self.llm.provider}). To switch, set MEMKERNEL_PROVIDER in the "
+                          f"environment", stacklevel=3)
 
     def _use_provider(self, name: str) -> None:
         """Switch to the preset of another provider. Nothing that belongs to the old one is kept, above all no key."""

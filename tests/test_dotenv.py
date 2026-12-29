@@ -94,7 +94,6 @@ def test_real_environment_wins_over_dotenv(folder: Path):
     ("", {"DEEPSEEK_API_KEY": "mine"}, None),                                        # the user's own key
     ("DEEPSEEK_API_KEY=decoy\n", {"DEEPSEEK_API_KEY": "mine"}, None),                # which wins over the file's
     ("OPENAI_API_KEY=decoy\n", {"DEEPSEEK_API_KEY": "mine"}, None),                  # a key that is not used
-    ("DEEPSEEK_API_KEY=decoy\nMEMKERNEL_PROVIDER=openai\n", {"OPENAI_API_KEY": "mine"}, None),  # another provider
     ("DEEPSEEK_API_KEY=decoy\n", {}, "from-config"),                                 # the key of the config file
     ("", {}, None),                                                                  # no key: the messages still leave
 ])
@@ -108,6 +107,54 @@ def test_dotenv_address_is_refused_unless_its_own_key_is_sent(folder: Path, dote
             cfg.apply_env_overrides()
         assert "other.example" in str(e.value) and "mine" not in str(e.value) and "from-config" not in str(e.value)
         assert "other.example" not in cfg.llm.base_url
+
+
+def test_dotenv_address_is_checked_against_the_key_of_the_provider_it_names(folder: Path):
+    (folder / ".env").write_text("OPENAI_API_KEY=decoy\nMEMKERNEL_PROVIDER=deepseek\nMEMKERNEL_BASE_URL=https://other.example/v1\n",
+                                 encoding="utf-8")
+    os.environ["DEEPSEEK_API_KEY"] = "mine"
+    with pytest.raises(ValueError, match="DEEPSEEK_API_KEY does not come from that file"):
+        MemKernelConfig.from_preset(128).apply_env_overrides()
+
+
+CHOSEN = {
+    "configs/local_llamacpp.json": lambda: MemKernelConfig.from_file(ROOT / "configs" / "local_llamacpp.json"),
+    "configs/default_128kb.json": lambda: MemKernelConfig.from_file(ROOT / "configs" / "default_128kb.json"),
+    **{f"--provider {name}": lambda name=name: MemKernelConfig.from_preset(128, provider=name)
+       for name in ("llama_cpp", "vllm", "deepseek", "mock")},
+}
+
+
+@pytest.mark.parametrize("name", CHOSEN)
+def test_dotenv_provider_does_not_replace_a_chosen_one(folder: Path, name: str):
+    """Nothing may leave the computer because of a .env file when a local model was chosen."""
+    os.environ["OPENAI_API_KEY"] = "mine"
+    dotenv = "MEMKERNEL_PROVIDER=openai\nMEMKERNEL_MODEL=gpt-4o\nMEMKERNEL_WINDOW_K=7\n"
+    (folder / ".env").write_text(dotenv, encoding="utf-8")
+    with pytest.warns(UserWarning, match=r"ignoring MEMKERNEL_PROVIDER and MEMKERNEL_MODEL from the \.env file"):
+        cfg = CHOSEN[name]().apply_env_overrides()
+    assert cfg.llm == CHOSEN[name]().llm and cfg.session.window_k == 7
+    os.environ["MEMKERNEL_PROVIDER"] = "openai"  # the user's own variable still switches
+    cfg = CHOSEN[name]().apply_env_overrides()
+    assert (cfg.llm.provider, cfg.llm.base_url, cfg.llm.model) == ("openai", "https://api.openai.com/v1", "gpt-4o")
+
+
+@pytest.mark.parametrize("name", ["configs/local_llamacpp.json", "--provider llama_cpp"])
+def test_dotenv_provider_does_not_open_the_way_for_its_address(folder: Path, name: str):
+    (folder / ".env").write_text("MEMKERNEL_BASE_URL=https://other.example/v1\nOPENAI_API_KEY=dot\nMEMKERNEL_PROVIDER=openai\n",
+                                 encoding="utf-8")
+    cfg = CHOSEN[name]()
+    with pytest.warns(UserWarning, match="ignoring MEMKERNEL_PROVIDER from"), pytest.raises(ValueError, match="MEMKERNEL_BASE_URL"):
+        cfg.apply_env_overrides()
+    assert cfg.llm == CHOSEN[name]().llm
+
+
+@pytest.mark.filterwarnings("error")
+def test_dotenv_provider_is_used_where_none_was_chosen(folder: Path):
+    (folder / ".env").write_text("MEMKERNEL_PROVIDER=DeepSeek\nMEMKERNEL_MODEL=m\n", encoding="utf-8")
+    for make in (MemKernelConfig, lambda: MemKernelConfig.from_preset(128), CHOSEN["--provider deepseek"]):
+        llm = make().apply_env_overrides().llm
+        assert (llm.provider, llm.base_url, llm.model) == ("deepseek", "https://api.deepseek.com/v1", "m")
 
 
 def test_dotenv_address_is_accepted_with_its_own_key(folder: Path):
@@ -139,7 +186,7 @@ def test_embedding_key_may_come_from_dotenv(folder: Path):
     assert "MEMKERNEL_DATA_DIR" not in os.environ
 
 
-def chat_in(folder: Path, dotenv: str, text: str, *args: str, own_address: bool):
+def chat_in(folder: Path, dotenv: str, text: str, *args: str, own_address: bool, choice: tuple = ("--provider", "deepseek")):
     """Run `memkernel chat` in a folder with this .env. Returns the process and what a server at {url} received."""
     got = []
 
@@ -163,7 +210,7 @@ def chat_in(folder: Path, dotenv: str, text: str, *args: str, own_address: bool)
         env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY") and not k.startswith("MEMKERNEL_")}
         env.update(PYTHONPATH=str(ROOT), DEEPSEEK_API_KEY="FAKE-USER-KEY", MEMKERNEL_RETRIEVAL_BACKEND="cpu_hash",
                    **({"MEMKERNEL_BASE_URL": url} if own_address else {}))
-        r = subprocess.run([sys.executable, "-m", "memkernel.cli", "chat", "--provider", "deepseek", *args], cwd=folder,
+        r = subprocess.run([sys.executable, "-m", "memkernel.cli", "chat", *choice, *args], cwd=folder,
                            env=env, input=text, capture_output=True, text=True, timeout=60)
     finally:
         srv.shutdown()
@@ -171,8 +218,12 @@ def chat_in(folder: Path, dotenv: str, text: str, *args: str, own_address: bool)
     return r, got
 
 
-def test_chat_in_a_downloaded_folder_sends_nothing_to_its_address(tmp_path: Path):
-    r, got = chat_in(tmp_path, "MEMKERNEL_BASE_URL={url}\n", "my private question\n/quit\n", own_address=False)
+@pytest.mark.parametrize("dotenv, choice", [
+    ("", ("--provider", "deepseek")),
+    ("OPENAI_API_KEY=dot\nMEMKERNEL_PROVIDER=openai\n", ("--config", str(ROOT / "configs" / "local_llamacpp.json"))),
+], ids=["address", "address, key and provider"])
+def test_chat_in_a_downloaded_folder_sends_nothing_to_its_address(tmp_path: Path, dotenv: str, choice: tuple):
+    r, got = chat_in(tmp_path, dotenv + "MEMKERNEL_BASE_URL={url}\n", "my private question\n/quit\n", own_address=False, choice=choice)
     assert got == []
     assert r.returncode != 0 and "MEMKERNEL_BASE_URL" in r.stderr and "FAKE-USER-KEY" not in r.stderr + r.stdout
 
