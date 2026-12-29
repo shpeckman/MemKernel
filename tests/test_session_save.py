@@ -140,3 +140,10 @@ def test_a_failed_day_change_keeps_its_turn():
     assert len(stored(sess)) == 3
     assert sess._native_sess.cur_day == 2
     sess.close()
+
+
+def test_the_native_window_is_readable_from_python():
+    sess = session(Extractor())
+    chat_three(sess)
+    assert [t.user for t in sess._native_sess.recent_turns()] == [f"{n} owns printer {n[0]}." for n in NAMES]
+    sess.close()
