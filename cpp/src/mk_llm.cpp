@@ -35,6 +35,7 @@ using json = nlohmann::json;
 namespace {
 
 constexpr const char * kTimeoutError = "Timeout was reached";  // the words of libcurl
+constexpr const char * kSessionHeader = "x-opencode-session";
 
 #ifdef _WIN32
 // ================================================================ Native Windows WinHTTP transport
@@ -339,21 +340,39 @@ GoBillingInfo read_go_billing(const json & usage) {
     return info;
 }
 
-// ================================================================ Retry rules
-constexpr double kMaxRetryAfterS = 60.0;
+bool is_go_source(const std::string & billing_source) {
+    return billing_source == "go" || billing_source == "go-plus";
+}
 
+// Returns whether a reply names a charge outside the plan. Missing fields name none.
+bool names_charge(const GoBillingInfo & bill) {
+    return bill.cost > 0.0 || (!bill.billing_source.empty() && !is_go_source(bill.billing_source));
+}
+
+// ================================================================ Request headers
+// Throws if a header could end early and start another. Names the header, never its value, which may be a key.
+void check_header(const std::string & name, const std::string & value) {
+    static const std::string kUnsafe("\r\n\0", 3);
+    if (name.find_first_of(kUnsafe) != std::string::npos) {
+        throw std::invalid_argument("the name of an LLM request header contains a line break or NUL");
+    }
+    if (value.find_first_of(kUnsafe) != std::string::npos) {
+        throw std::invalid_argument("LLM request header " + name + " contains a line break or NUL");
+    }
+}
+
+// ================================================================ Retry rules
 bool is_transient(long status) {
     return status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
 }
 
 // Returns how long to wait before the next attempt: what the server asks for, up to a limit, or a growing pause.
-double retry_delay_s(int32_t attempt, const std::string & retry_after, double timeout_s) {
+double retry_delay_s(int32_t attempt, const std::string & retry_after) {
     const bool in_seconds = !retry_after.empty() &&
         std::all_of(retry_after.begin(), retry_after.end(), [](char c) { return c >= '0' && c <= '9'; });
     if (in_seconds) {
-        const double limit = std::min(kMaxRetryAfterS, std::max(1.0, timeout_s));
         double asked = 0.0;
-        for (char c : retry_after) asked = std::min(limit, asked * 10.0 + (c - '0'));
+        for (char c : retry_after) asked = std::min(kMaxRetryAfterS, asked * 10.0 + (c - '0'));
         return asked;
     }
     std::mt19937 rng(std::random_device{}());
@@ -414,13 +433,13 @@ struct ReplyReader {
             }
             body.append(data, n);
             if (!stream) return true;
-            size_t pos = 0;
-            bool heard = false;
-            for (size_t nl; error.empty() && (nl = body.find('\n', pos)) != std::string::npos; pos = nl + 1) {
-                heard = read_event(body.substr(pos, nl - pos)) || heard;
+            for (size_t nl; error.empty() && (nl = body.find('\n', n_read)) != std::string::npos; n_read = nl + 1) {
+                read_line(body.substr(n_read, nl - n_read));
             }
-            body.erase(0, pos);
-            if (heard) heard_at = monotonic_sec();  // after the callback, whose time is not the server's
+            if (has_events) {  // until then the body may turn out to be a whole reply
+                body.erase(0, n_read);
+                n_read = 0;
+            }
             return error.empty();
         } catch (...) {
             failure = std::current_exception();
@@ -441,13 +460,23 @@ struct ReplyReader {
     }
 
     // Returns whether the provider has already worked on this reply, so that it is paid for and must not be repeated.
-    bool is_paid() const { return !content.empty() || !usage.empty(); }
+    // Reasoning and tool calls count like visible text.
+    bool is_paid() const { return has_choice || !usage.empty(); }
+
+    // Returns whether the reply came as one JSON object. Some servers answer a stream request that way.
+    bool is_whole() const { return !stream || !reply.is_null(); }
 
     // Ends a reply that arrived with a success status, and returns what is wrong with it, or nothing.
     std::string finish() {
         if (stream) {
-            read_event(body);
-            body.clear();
+            read_line(body.substr(n_read));
+            if (!has_events) {
+                json whole = json::parse(body, nullptr, false);
+                if (first_choice(whole).is_object() || !field(whole, "usage").empty()) {
+                    reply = std::move(whole);
+                    return "";
+                }
+            }
             if (error.empty() && !complete()) error = "the stream ended before the reply was complete";
             return error;
         }
@@ -462,7 +491,7 @@ struct ReplyReader {
     // Returns the reply, or what has arrived of a stream that broke off.
     LLMResponse response(const std::string & requested_model, bool go) const {
         LLMResponse r;
-        const json & use = stream ? usage : field(reply, "usage");
+        const json & use = is_whole() ? field(reply, "usage") : usage;
         if (use.is_object()) r.raw_usage = use;
         r.prompt_tokens = count_or_zero(field(use, "prompt_tokens"));
         r.completion_tokens = count_or_zero(field(use, "completion_tokens"));
@@ -477,7 +506,7 @@ struct ReplyReader {
             r.billing_source = text_or(field(field(use, "opencode"), "billing_source"), "standard");
             r.cost = number_or(field(use, "cost"), 0.0);
         }
-        if (stream) {
+        if (!is_whole()) {
             r.content = content;
             r.model = model.empty() ? requested_model : model;
             r.finish_reason = !complete() ? "incomplete" : finish_reason.empty() ? "stop" : finish_reason;
@@ -497,8 +526,11 @@ struct ReplyReader {
     bool need_usage;             // a stream without it is only complete after its end mark
     std::exception_ptr failure;  // what a callback threw
     std::string error;           // why the reply is of no use
-    std::string body;            // bytes not read yet; of an HTTP error the start of the text
+    std::string body;            // bytes that may still be needed; of an HTTP error the start of the text
+    size_t n_read = 0;           // how many of them were searched for events
     json reply;                  // a reply that was not streamed
+    bool has_events = false;
+    bool has_choice = false;     // an event of the stream brought a part of the answer
     std::string content;         // the text of a stream so far
     std::string model;
     std::string finish_reason;
@@ -511,37 +543,42 @@ private:
 
     bool complete() const { return done || (!finish_reason.empty() && !(need_usage && usage.empty())); }
 
-    // Returns whether the line holds an event.
-    bool read_event(const std::string & line) {
-        if (done || !starts_with(line, "data:")) return false;
+    void read_line(const std::string & line) {
+        if (done || !starts_with(line, "data:")) return;
         const std::string data = trim(line.substr(5));
-        if (data.empty()) return false;
+        if (data.empty()) return;
+        has_events = true;
+        read_event(data);
+        heard_at = monotonic_sec();  // after the callback, whose time is not the server's
+    }
+
+    void read_event(const std::string & data) {
         if (data == "[DONE]") {
             done = true;
-            return true;
+            return;
         }
         json event;
         try {
             event = json::parse(data);
         } catch (const json::exception & e) {
             error = std::string("unreadable event in the stream: ") + e.what();
-            return true;
+            return;
         }
         const json & err = field(event, "error");
         if (!err.is_null()) {
             error = "error event in the stream: " + err.dump(-1, ' ', false, json::error_handler_t::replace);
-            return true;
+            return;
         }
         if (field(event, "usage").is_object()) usage = field(event, "usage");
         model = text_or(field(event, "model"), model);
         const json & choice = first_choice(event);
+        has_choice = has_choice || choice.is_object();
         const std::string reason = text_or(field(choice, "finish_reason"), "");
         if (!reason.empty()) finish_reason = reason;
         const std::string piece = text_or(field(field(choice, "delta"), "content"), "");
-        if (piece.empty()) return true;
+        if (piece.empty()) return;
         content += piece;
         if (on_delta && *on_delta) (*on_delta)(piece);
-        return true;
     }
 };
 
@@ -726,10 +763,32 @@ std::optional<LLMResponse> read_cache(const std::string & file) {
     return std::nullopt;
 }
 
-// Returns whether a reply is worth repeating.
-bool is_cacheable(const LLMResponse & resp, bool want_object) {
+// Returns whether a value has a type of JSON Schema, which may be a list of types. Without a type any value fits.
+bool has_type(const json & value, const json & type) {
+    if (type.is_array()) {
+        return std::any_of(type.begin(), type.end(), [&value](const json & t) { return has_type(value, t); });
+    }
+    const std::string name = text_or(type, "");
+    if (name == "integer") return value.is_number() && std::trunc(value.get<double>()) == value.get<double>();
+    return name.empty() || name == value.type_name();
+}
+
+// Returns whether an object has the fields that a schema requires. Looks only at their type, not into them.
+bool has_required_fields(const json & obj, const json & schema) {
+    const json & required = field(schema, "required");
+    return !required.is_array() || std::all_of(required.begin(), required.end(), [&](const json & name) {
+        if (!name.is_string()) return true;
+        const std::string key = name.get<std::string>();
+        return obj.contains(key) && has_type(obj[key], field(field(field(schema, "properties"), key.c_str()), "type"));
+    });
+}
+
+// Returns whether a reply is worth repeating. With a schema, its JSON object must have the required fields.
+bool is_cacheable(const LLMResponse & resp, const json * schema) {
     if (resp.finish_reason == "length" || (resp.content.empty() && resp.tool_calls.empty())) return false;
-    return !want_object || extract_json_object(resp.content).has_value();
+    if (!schema) return true;
+    const auto obj = extract_json_object(resp.content);
+    return obj && has_required_fields(*obj, *schema);
 }
 
 }  // namespace
@@ -797,7 +856,7 @@ GoBillingInfo verify_go_billing(const json & usage) {
         throw BillingViolationError("missing usage.opencode metadata: " + usage.dump());
     }
     const GoBillingInfo info = read_go_billing(usage);
-    if ((info.billing_source != "go" && info.billing_source != "go-plus") || info.cost != 0.0) {
+    if (!is_go_source(info.billing_source) || info.cost != 0.0) {
         throw BillingViolationError(
             "OpenCode Go circuit breaker tripped: billing_source='" + info.billing_source +
             "', cost=" + std::to_string(info.cost)
@@ -829,12 +888,23 @@ LLMClient::LLMClient(const LLMConfig & cfg, OverrideFn override_fn)
             throw BillingViolationError("refusing non-Go usage endpoint: " + cfg_.usage_url);
         }
     }
+    if (!override_fn_) {  // a mistake in the configuration has to show now, not at each request
+        check_header("Authorization", configured_api_key().value_or(""));
+        check_header("User-Agent", cfg_.user_agent);
+        for (const auto & kv : cfg_.extra_headers) check_header(kv.first, kv.second);
+        if (cfg_.enforce_go_billing) check_header(kSessionHeader, cfg_.default_session_id);
+    }
 }
 
-std::string LLMClient::resolve_api_key() const {
+std::optional<std::string> LLMClient::configured_api_key() const {
     const std::string key = trim(cfg_.api_key);
     if (!key.empty()) return key;
     if (const char * v = std::getenv(cfg_.api_key_env.c_str())) return trim(v);
+    return std::nullopt;
+}
+
+std::string LLMClient::resolve_api_key() const {
+    if (const auto key = configured_api_key()) return *key;
     const auto & keys = dotenv_keys();
     const auto it = keys.find(cfg_.api_key_env);
     return it == keys.end() ? "" : it->second;
@@ -896,11 +966,8 @@ json LLMClient::build_payload(const json & messages, const ChatRequestOptions & 
 
 std::vector<std::string> LLMClient::build_headers(const std::string & session_id) const {
     std::vector<std::string> lines;
-    // Names the header in the error, never its value, which may be a key.
     const auto add = [&lines](const std::string & name, const std::string & value) {
-        const auto is_safe = [](const std::string & s) { return s.find_first_of(std::string("\r\n\0", 3)) == std::string::npos; };
-        if (!is_safe(name)) throw std::invalid_argument("the name of an LLM request header contains a line break or NUL");
-        if (!is_safe(value)) throw std::invalid_argument("LLM request header " + name + " contains a line break or NUL");
+        check_header(name, value);
         lines.push_back(name + ": " + value);
     };
     add("Content-Type", "application/json");
@@ -909,7 +976,7 @@ std::vector<std::string> LLMClient::build_headers(const std::string & session_id
     if (!key.empty()) add("Authorization", "Bearer " + key);
     for (const auto & kv : cfg_.extra_headers) add(kv.first, kv.second);
     const std::string sid = session_id.empty() ? cfg_.default_session_id : session_id;
-    if (!sid.empty() && cfg_.enforce_go_billing) add("x-opencode-session", sid);
+    if (!sid.empty() && cfg_.enforce_go_billing) add(kSessionHeader, sid);
     return lines;
 }
 
@@ -942,6 +1009,8 @@ void LLMClient::request(
             error = "bad reply from " + url + ": " + excerpt(reader.error, 500);
         } else if (!res.error.empty() && !reader.done) {
             error = "request error for " + url + ": " + res.error;
+            // Someone waits for a stream, and has waited for as long as the limit allows.
+            can_retry = !(reader.stream && res.error == kTimeoutError);
         } else if (res.status < 200 || res.status >= 300) {
             error = "HTTP " + std::to_string(res.status) + " from " + url + ": " + excerpt(reader.body, 500);
             can_retry = is_transient(res.status);
@@ -953,7 +1022,7 @@ void LLMClient::request(
         if (token.cancelled()) throw stop();
         // Text that the caller has already seen cannot be taken back, and a paid reply must be counted.
         if (!can_retry || reader.is_paid() || attempt >= cfg_.max_retries) throw LLMRequestError(error);
-        if (!token.wait_for(retry_delay_s(attempt, res.retry_after, cfg_.timeout_s))) throw stop();
+        if (!token.wait_for(retry_delay_s(attempt, res.retry_after))) throw stop();
     }
 }
 
@@ -1009,8 +1078,11 @@ std::string LLMClient::find_billing_violation(const json & usage) {
         verify_go_billing(usage);
         return "";
     } catch (const BillingViolationError & e) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (billing_violation_.empty()) billing_violation_ = e.what();
+        // Missing fields are no sign of a charge: they fail this call, but the next reply may have them.
+        if (names_charge(read_go_billing(usage))) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (billing_violation_.empty()) billing_violation_ = e.what();
+        }
         return e.what();
     }
 }
@@ -1021,10 +1093,13 @@ LLMResponse LLMClient::run(const json & messages, const ChatRequestOptions & opt
     json payload = build_payload(messages, opts);
     const std::string key = llm_cache_key(payload);
 
-    // A reply that is there at once reaches a stream's callback as one piece.
+    // Hands a reply that is there at once to a stream's callback, as one piece.
+    const auto show = [&mode](const LLMResponse & resp) {
+        if (mode.on_delta && *mode.on_delta && !resp.content.empty()) (*mode.on_delta)(resp.content);
+    };
     const auto deliver = [&](LLMResponse resp) {
         record(resp, sid, opts.tag);
-        if (mode.on_delta && *mode.on_delta && !resp.content.empty()) (*mode.on_delta)(resp.content);
+        show(resp);
         return resp;
     };
     OverrideFn ov;
@@ -1037,7 +1112,7 @@ LLMResponse LLMClient::run(const json & messages, const ChatRequestOptions & opt
     }
     const std::string cfile = opts.use_cache.value_or(cfg_.use_cache) ? cache_file_path(model, key) : "";
     if (!cfile.empty()) {
-        if (auto hit = read_cache(cfile); hit && is_cacheable(*hit, mode.want_object)) return deliver(std::move(*hit));
+        if (auto hit = read_cache(cfile); hit && is_cacheable(*hit, mode.schema)) return deliver(std::move(*hit));
     }
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1064,13 +1139,10 @@ LLMResponse LLMClient::run(const json & messages, const ChatRequestOptions & opt
     try {
         request(chat_url_, &payload, sid, reader);
     } catch (...) {
-        if (reader.is_paid()) {
-            const LLMResponse partial = received();
-            if (!partial.raw_usage.empty()) find_billing_violation(partial.raw_usage);
-        }
+        if (reader.is_paid()) find_billing_violation(received().raw_usage);
         throw;  // what went wrong first is the error to report
     }
-    const bool has_choice = mode.stream || first_choice(reader.reply).is_object();
+    const bool has_choice = !reader.is_whole() || first_choice(reader.reply).is_object();
     const bool has_usage = !field(reader.reply, "usage").empty();
     LLMResponse resp;
     if (has_choice || has_usage) {
@@ -1082,7 +1154,8 @@ LLMResponse LLMClient::run(const json & messages, const ChatRequestOptions & opt
         const std::string raw = reader.reply.dump(-1, ' ', false, json::error_handler_t::replace);
         throw LLMRequestError("empty choices in LLM response: " + excerpt(raw, 400));
     }
-    if (!cfile.empty() && is_cacheable(resp, mode.want_object)) write_cache(cfile, resp);
+    if (reader.is_whole()) show(resp);
+    if (!cfile.empty() && is_cacheable(resp, mode.schema)) write_cache(cfile, resp);
     return resp;
 }
 
@@ -1171,7 +1244,7 @@ std::pair<std::optional<json>, LLMResponse> LLMClient::chat_json(
     }
 
     CallMode call;
-    call.want_object = true;
+    call.schema = &schema;
     LLMResponse resp = run(req_msgs, req_opts, call);
     std::string trimmed = clean_text(resp.content);
     if (resp.finish_reason == "length" || trimmed.empty()) {

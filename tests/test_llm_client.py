@@ -130,22 +130,16 @@ def test_a_refused_request_is_not_repeated(serve, method: str):
     assert len(srv.requests) == 1
 
 
-@pytest.mark.parametrize("retry_after", ["4", "86400", "9" * 400])
-def test_retry_after_does_not_outlast_the_time_limit(serve, retry_after: str):
-    srv = serve(lambda h, n: h.send(reply("fine")) if n > 1 else h.send({}, 429, Retry_After=retry_after))
-    out: list = []
-    client = make_client(srv, timeout_s=1, max_retries=1)
+def test_retry_after_may_be_longer_than_the_time_limit(serve):
+    ready: list[float] = []
 
-    def run():
-        try:
-            out.append(client.chat(MESSAGES).content)
-        except Exception as e:  # noqa: BLE001 - the assertion below shows it
-            out.append(e)
+    def answer(h: Handler, n: int):
+        ready.append(time.monotonic() + 3.0) if n == 1 else None
+        h.send(reply("fine")) if time.monotonic() >= ready[0] else h.send({}, 429, Retry_After="3")
 
-    worker = threading.Thread(target=run, daemon=True)  # the test must end even if the client waits for a day
-    worker.start()
-    worker.join(3.0)
-    assert out == ["fine"]
+    srv = serve(answer)
+    assert make_client(srv, timeout_s=1, max_retries=1).chat(MESSAGES).content == "fine"
+    assert len(srv.requests) == 2
 
 
 @pytest.mark.parametrize("method", ["chat", "chat_stream"])
@@ -221,6 +215,66 @@ def test_a_stream_that_broke_after_its_first_text_is_not_sent_twice(serve):
     assert pieces == ["Never mix "] and len(srv.requests) == 1
 
 
+def part(**fields) -> dict:
+    return {"model": "m", "choices": [{"index": 0, "delta": fields, "finish_reason": None}]}
+
+
+@pytest.mark.parametrize("event", [
+    part(reasoning_content="step "),
+    part(tool_calls=[{"index": 0, "function": {"name": "f", "arguments": "{"}}]),
+])
+def test_a_stream_that_broke_while_the_model_was_thinking_is_counted_once(serve, tmp_path: Path, event: dict):
+    srv = serve(lambda h, n: h.stream(*[event] * 5))
+    client = make_client(srv, max_retries=3, audit_path=tmp_path / "audit.jsonl")
+    with pytest.raises(LLMRequestError):
+        client.chat_stream(MESSAGES)
+    assert len(srv.requests) == 1 and client.n_live_calls == 1
+    (row,) = (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    assert json.loads(row)["finish_reason"] == "incomplete"
+
+
+@pytest.mark.parametrize("indent, end", [(None, ""), (None, "\n"), (2, "\r\n")])
+def test_a_stream_request_may_get_a_whole_reply(serve, tmp_path: Path, indent: int | None, end: str):
+    body = (json.dumps(reply("one\ntwo", {**USAGE, "cost": 0.25}), indent=indent) + end).encode()
+    srv = serve(lambda h, n: h.send(body))
+    client = make_client(srv, max_retries=2, use_cache=True, cache_dir=tmp_path)
+    pieces: list[str] = []
+    got = [client.chat_stream(MESSAGES, on_delta=pieces.append) for _ in range(2)]
+    assert [(r.content, r.finish_reason, r.prompt_tokens, r.from_cache) for r in got] == [
+        ("one\ntwo", "stop", 10, False), ("one\ntwo", "stop", 10, True)]
+    assert pieces == ["one\ntwo"] * 2 and len(srv.requests) == 1
+    assert (client.n_live_calls, client.stats()["total_cost_usd"]) == (1, 0.25)
+
+
+def test_an_error_in_the_callback_of_a_whole_reply_reaches_the_caller(serve, tmp_path: Path):
+    srv = serve(lambda h, n: h.send(reply("fine")))
+    client = make_client(srv, max_retries=2, use_cache=True, cache_dir=tmp_path)
+
+    def on_delta(piece: str):
+        raise RuntimeError("the reader went away")
+
+    with pytest.raises(RuntimeError, match="the reader went away"):
+        client.chat_stream(MESSAGES, on_delta=on_delta)
+    assert len(srv.requests) == 1 and client.n_live_calls == 1
+    assert not list(tmp_path.rglob("*.json"))
+
+
+@pytest.mark.parametrize("body", [{"error": {"message": "overloaded"}}, [], b"<html>busy</html>", b""])
+def test_a_stream_request_answered_with_neither_events_nor_a_reply_is_tried_again(serve, body):
+    srv = serve(lambda h, n: h.stream(delta("fine", "stop"), DONE) if n > 1 else h.send(body))
+    client = make_client(srv, max_retries=1)
+    assert client.chat_stream(MESSAGES).content == "fine"
+    assert len(srv.requests) == 2 and client.n_live_calls == 1
+
+
+def test_a_silent_server_holds_a_stream_for_one_time_limit_only(serve):
+    srv = serve(lambda h, n: time.sleep(4.0))
+    t0 = time.perf_counter()
+    with pytest.raises(LLMRequestError, match="Timeout"):
+        make_client(srv, timeout_s=1, max_retries=4).chat_stream(MESSAGES)
+    assert time.perf_counter() - t0 < 3.5 and len(srv.requests) == 1
+
+
 @pytest.mark.parametrize("end", [
     f"data: {json.dumps(delta('world.', 'length', usage=USAGE))}".encode(),  # no newline
     f"data: {json.dumps(delta('world.', 'length', usage=USAGE))}\r\n\r\n: bye\r\n".encode(),
@@ -267,6 +321,35 @@ def test_a_reply_without_json_is_asked_for_again(serve, tmp_path: Path):
     got = [client.chat_json(MESSAGES, "s", {}) for _ in range(3)]
     assert [obj for obj, _ in got] == [None, {"ops": []}, {"ops": []}]
     assert [resp.from_cache for _, resp in got] == [False, False, True]
+
+
+OPS_SCHEMA = {
+    "type": "object",
+    "properties": {"ops": {"type": "array"}, "n": {"type": "integer"}, "note": {"type": ["string", "null"]}, "any": {}},
+    "required": ["ops", "n", "note", "any"],
+}
+GOOD_OPS = {"ops": [], "n": 1, "note": None, "any": 0.5}
+
+
+@pytest.mark.parametrize("wrong", [
+    {}, {"operations": []}, {**GOOD_OPS, "ops": "none"}, {**GOOD_OPS, "n": 1.5}, {**GOOD_OPS, "n": True}, {**GOOD_OPS, "note": 1},
+])
+def test_an_object_of_the_wrong_shape_is_asked_for_again(serve, tmp_path: Path, wrong: dict):
+    srv = serve(lambda h, n: h.send(reply(json.dumps(wrong if n == 1 else GOOD_OPS))))
+    client = make_client(srv, use_cache=True, cache_dir=tmp_path)
+    got = [client.chat_json(MESSAGES, "s", OPS_SCHEMA) for _ in range(3)]
+    assert [obj for obj, _ in got] == [wrong, GOOD_OPS, GOOD_OPS]
+    assert [resp.from_cache for _, resp in got] == [False, False, True]
+
+
+def test_a_cached_object_of_the_wrong_shape_is_replaced(serve, tmp_path: Path):
+    srv = serve(lambda h, n: h.send(reply(json.dumps(GOOD_OPS))))
+    client = make_client(srv, use_cache=True, cache_dir=tmp_path)
+    client.chat_json(MESSAGES, "s", OPS_SCHEMA)
+    (file,) = tmp_path.rglob("*.json")
+    file.write_text(json.dumps({"content": '{"operations": []}'}), encoding="utf-8")
+    assert [client.chat_json(MESSAGES, "s", OPS_SCHEMA)[0] for _ in range(2)] == [GOOD_OPS, GOOD_OPS]
+    assert len(srv.requests) == 2
 
 
 @pytest.mark.parametrize("damage", ["", "{", "[]", '{"content": null}'])
@@ -422,21 +505,36 @@ def test_the_line_break_of_a_key_file_is_dropped(serve):
     assert dict(srv.requests[0]["headers"])["Authorization"] == "Bearer KEY"
 
 
-@pytest.mark.parametrize("method", ["chat", "chat_stream"])
 @pytest.mark.parametrize("options", [
     {"api_key": "KEY\r\nX-Injected: 1"},
     {"api_key": "KEY\nX-Injected: 1"},
+    {"api_key": "", "api_key_env": "TEST_BROKEN_KEY"},
     {"extra_headers": {"X-A": "b\r\nX-Injected: 1"}},
     {"extra_headers": {"X-A: b\r\nX-Injected": "1"}},
     {"extra_headers": {"X-A": "b\0c"}},
     {"user_agent": "me\r\nX-Injected: 1"},
 ])
-def test_a_header_cannot_smuggle_in_another(serve, method: str, options: dict):
+def test_a_header_cannot_smuggle_in_another(serve, monkeypatch, options: dict):
+    monkeypatch.setenv("TEST_BROKEN_KEY", "KEY\nX-Injected: 1")
     srv = serve(lambda h, n: h.send(reply()))
-    with pytest.raises(ValueError, match="line break") as e:
-        call(make_client(srv, **options), method)
+    with pytest.raises(ValueError, match="line break") as e:  # at once, not at the first request
+        make_client(srv, **options)
     assert "KEY" not in str(e.value)
+
+
+@pytest.mark.parametrize("method", ["chat", "chat_stream"])
+def test_a_key_that_broke_later_is_not_sent(serve, monkeypatch, method: str):
+    srv = serve(lambda h, n: h.send(reply()))
+    client = make_client(srv, api_key="", api_key_env="TEST_BROKEN_KEY")
+    monkeypatch.setenv("TEST_BROKEN_KEY", "KEY\nX-Injected: 1")
+    with pytest.raises(ValueError, match="line break"):
+        call(client, method)
     assert srv.requests == []
+
+
+def test_a_mock_backend_does_not_read_any_key(monkeypatch):
+    monkeypatch.setenv(LLMConfig.api_key_env, "KEY\nX-Injected: 1")
+    assert build_llm_client(LLMConfig(provider="mock")).chat(MESSAGES).content == "ok"
 
 
 # ------------------------------------------------------------------ The billing guard and cancelling, from C++
@@ -447,17 +545,25 @@ def llama_cpp_dir() -> Path | None:
     return next((p for p in candidates if (p / "vendor/hash/sha256/sha256.c").is_file()), None)
 
 
+REPLACED = {
+    f'"{llm.OPENCODE_GO_BASE}"': '"http:/"',  # the billing guard accepts any http:// address
+    "kMaxRetryAfterS = 60.0": "kMaxRetryAfterS = 2.0",
+}
+
+
 @pytest.fixture(scope="module")
 def build_driver(tmp_path_factory):
-    """Compiles a driver of cpp/tests with the client; the billing guard then accepts any http:// address."""
+    """Compiles a driver of cpp/tests with the client; the constants in REPLACED get values that fit a test."""
     cc, cxx, llama = shutil.which("cc"), shutil.which("c++"), llama_cpp_dir()
     if os.name == "nt" or not cc or not cxx or llama is None:
         pytest.skip("needs a Unix C++ compiler and the llama.cpp sources")
     out = tmp_path_factory.mktemp("driver")
     env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
     header = (ROOT / "cpp/src/mk_llm.hpp").read_text(encoding="utf-8")
-    assert header.count(f'"{llm.OPENCODE_GO_BASE}"') == 1
-    (out / "mk_llm.hpp").write_text(header.replace(f'"{llm.OPENCODE_GO_BASE}"', '"http:/"'), encoding="utf-8")
+    for old, new in REPLACED.items():
+        assert header.count(old) == 1
+        header = header.replace(old, new)
+    (out / "mk_llm.hpp").write_text(header, encoding="utf-8")
     for name in ("mk_llm.cpp", "mk_text.cpp", "mk_text.hpp"):
         shutil.copy(ROOT / "cpp/src" / name, out)
     folders = ("vendor", "vendor/hash", "src", "include", "ggml/include")
@@ -532,6 +638,46 @@ def test_a_passing_server_error_does_not_trip_the_billing_guard(serve, billing_d
     srv = serve(answer)
     steps = billing_driver(srv.url, tmp_path / "audit.jsonl", 0, "chat", "stream", "chat")
     assert [s["outcome"] for s in steps] == ["request", "request", "ok"]
+
+
+def test_a_paid_whole_reply_to_a_stream_request_stops_all_requests(serve, billing_driver, tmp_path: Path):
+    srv = serve(lambda h, n: h.send(reply("hi", PAID)))
+    steps = billing_driver(srv.url, tmp_path / "audit.jsonl", 2, "stream", "stream")
+    assert [s["outcome"] for s in steps] == ["billing", "billing"]
+    stats = steps[-1]["stats"]
+    assert (len(srv.requests), stats["n_live_calls"], stats["total_cost_usd"]) == (1, 1, 0.25)
+
+
+@pytest.mark.parametrize("usage", [{}, USAGE, {**USAGE, "opencode": {}}, {**USAGE, "opencode": {"billing_source": "go"}}])
+def test_a_reply_without_billing_fields_fails_only_its_own_call(serve, billing_driver, tmp_path: Path, usage: dict):
+    srv = serve(lambda h, n: h.send(reply("hi", usage if n == 1 else COVERED)))
+    steps = billing_driver(srv.url, tmp_path / "audit.jsonl", 0, "chat", "chat", "chat")
+    assert [s["outcome"] for s in steps] == ["billing", "ok", "ok"]
+    assert steps[-1]["stats"]["n_live_calls"] == 3
+
+
+@pytest.mark.parametrize("usage", [
+    {**USAGE, "cost": 0.25},
+    {**USAGE, "opencode": {"cost": 0.25}},
+    {**USAGE, "opencode": {"billing_source": "balance"}},
+    {**USAGE, "opencode": {"billing_source": "go", "cost": 0.25}},
+])
+def test_any_named_charge_stops_all_requests(serve, billing_driver, tmp_path: Path, usage: dict):
+    srv = serve(lambda h, n: h.send(reply("hi", usage if n == 1 else COVERED)))
+    steps = billing_driver(srv.url, tmp_path / "audit.jsonl", 0, "chat", "chat")
+    assert [s["outcome"] for s in steps] == ["billing", "billing"] and len(srv.requests) == 1
+
+
+@pytest.mark.parametrize("retry_after", ["86400", "9" * 400])
+def test_a_server_cannot_ask_for_an_endless_wait(serve, billing_driver, tmp_path: Path, retry_after: str):
+    times: list[float] = []
+
+    def answer(h: Handler, n: int):
+        times.append(time.monotonic())
+        h.send(reply("hi", COVERED)) if n > 1 else h.send({}, 429, Retry_After=retry_after)
+
+    (step,) = billing_driver(serve(answer).url, tmp_path / "audit.jsonl", 1, "chat")
+    assert step["outcome"] == "ok" and 1.9 <= times[1] - times[0] < 4.0
 
 
 def silent(h: Handler, n: int):

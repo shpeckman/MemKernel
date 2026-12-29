@@ -15,6 +15,7 @@
 namespace mk {
 
 constexpr const char * kOpenCodeGoBase = "https://opencode.ai/inference/go";
+constexpr double kMaxRetryAfterS = 60.0;  // longest wait that a server can ask for
 
 class BillingViolationError : public std::runtime_error { using std::runtime_error::runtime_error; };
 class LLMRequestError : public std::runtime_error { using std::runtime_error::runtime_error; };
@@ -63,7 +64,7 @@ struct LLMConfig {
     std::string json_schema_mode = "strict";  // strict | json_object | prompt
     std::map<std::string, std::string> extra_headers;
     std::string user_agent = "memkernel/1.0";
-    double timeout_s = 90.0;       // limit for a whole reply, for the silence within a streamed one, and for Retry-After
+    double timeout_s = 90.0;       // limit for a whole reply, and for the silence within a streamed one
     int32_t max_retries = 4;
     double min_interval_s = 0.02;
     bool use_cache = false;
@@ -164,11 +165,13 @@ private:
     // Describes how a call differs from a plain chat().
     struct CallMode {
         bool stream = false;
-        bool want_object = false;  // a reply without a JSON object is of no use and must not be cached
+        const nlohmann::json * schema = nullptr;  // a reply without a JSON object of this shape must not be cached
         const StreamDeltaFn * on_delta = nullptr;
     };
 
     LLMResponse run(const nlohmann::json & messages, const ChatRequestOptions & opts, const CallMode & mode);
+    // Returns the key of the configuration or of the environment, which may be empty, or nothing if neither names one.
+    std::optional<std::string> configured_api_key() const;
     std::string resolve_api_key() const;
     std::string cache_file_path(const std::string & model, const std::string & key) const;
     void write_cache(const std::string & file, const LLMResponse & resp);
@@ -183,7 +186,7 @@ private:
     double reserve_slot();
     void record(const LLMResponse & resp, const std::string & session_id, const std::string & tag);
     void record_audit(const LLMResponse & resp, const std::string & session_id, const std::string & tag) const;
-    // Returns how a usage object breaks the billing rule, or nothing. After the first violation no request is sent.
+    // Returns how a usage object breaks the billing rule, or nothing. After one that names a charge no request is sent.
     std::string find_billing_violation(const nlohmann::json & usage);
 
     LLMConfig cfg_;
@@ -194,7 +197,7 @@ private:
     mutable std::mutex mu_;
     mutable std::mutex audit_mu_;
     double next_slot_s_ = 0.0;       // earliest start of the next request
-    std::string billing_violation_;  // the first one; no request is sent after it
+    std::string billing_violation_;  // the first one that names a charge; no request is sent after it
 
     int64_t n_live_calls_ = 0;
     int64_t n_cache_hits_ = 0;
