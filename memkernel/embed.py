@@ -102,19 +102,6 @@ def available_gguf(spec: str) -> str:
 
 
 # ---------------------------------------------------------------- Pure-CPU deterministic stack
-class CharTokenizer:
-    """Zero-dependency Unicode code-point tokenizer (for CPU tests & lightweight mode)."""
-
-    def encode(self, text: str) -> list[int]:
-        return [ord(c) for c in (text or "")]
-
-    def decode(self, ids: Sequence[int]) -> str:
-        return "".join(chr(int(i)) for i in ids)
-
-    def count_tokens(self, text: str) -> int:
-        return len(text or "")
-
-
 _PRINTABLE = "".join(map(chr, range(32, 127)))
 _WORD = string.digits + string.ascii_letters
 # Token numbers of PackedTokenizer above the code points: (first number, characters in a token, alphabet).
@@ -126,10 +113,38 @@ _TOKEN_GROUPS = (
 _TOKEN_DIGITS = tuple((first, size, {c: i for i, c in enumerate(chars)}) for first, size, chars in _TOKEN_GROUPS)
 
 
+def _token_text(token: int) -> str:
+    """Return the text of a token of CharTokenizer or PackedTokenizer."""
+    for first, size, alphabet in _TOKEN_GROUPS:
+        if token >= first:
+            number, chars = token - first, []
+            for _ in range(size):
+                number, digit = divmod(number, len(alphabet))
+                chars.append(alphabet[digit])
+            return "".join(reversed(chars))
+    return chr(token)
+
+
+class CharTokenizer:
+    """Zero-dependency Unicode code-point tokenizer (for CPU tests & lightweight mode).
+
+    It also decodes the tokens of PackedTokenizer, so each of the two can read stores written with the other.
+    """
+
+    def encode(self, text: str) -> list[int]:
+        return [ord(c) for c in (text or "")]
+
+    def decode(self, ids: Sequence[int]) -> str:
+        return "".join(_token_text(int(i)) for i in ids)
+
+    def count_tokens(self, text: str) -> int:
+        return len(text or "")
+
+
 class PackedTokenizer:
     """Zero-dependency tokenizer with up to four ASCII characters in a token, about as many as in one of a model.
 
-    Numbers below 0x110000 are single code points as in CharTokenizer, so stores written with that one can be read.
+    Numbers below 0x110000 are single code points as in CharTokenizer.
     """
 
     def encode(self, text: str) -> list[int]:
@@ -149,19 +164,8 @@ class PackedTokenizer:
                 i += 1
         return ids
 
-    @staticmethod
-    def _piece(token: int) -> str:
-        for first, size, alphabet in _TOKEN_GROUPS:
-            if token >= first:
-                number, chars = token - first, []
-                for _ in range(size):
-                    number, digit = divmod(number, len(alphabet))
-                    chars.append(alphabet[digit])
-                return "".join(reversed(chars))
-        return chr(token)
-
     def decode(self, ids: Sequence[int]) -> str:
-        return "".join(self._piece(int(i)) for i in ids)
+        return "".join(_token_text(int(i)) for i in ids)
 
     def count_tokens(self, text: str) -> int:
         return len(self.encode(text))

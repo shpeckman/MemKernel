@@ -213,13 +213,15 @@ def test_every_token_number_belongs_to_one_text():
     assert ids[-1] < 1 << 24
 
 
-def test_a_store_with_one_token_per_character_still_loads(tmp_path: Path):
+@pytest.mark.parametrize("writer, reader", [("cpu_hash", "openai_api"), ("openai_api", "cpu_hash")])
+def test_a_store_loads_with_the_tokenizer_of_the_other_backend(tmp_path: Path, writer: str, reader: str):
+    toks = {"cpu_hash": CharTokenizer(), "openai_api": api_stack()[0]}
     facts = ["The port of svc-a is 50001", "Zo\u00eb likes \u4e2d\u6587 and \U0001f600"]
-    old = MemKernelStore(CharTokenizer(), HASH, None, config=StoreConfig(capacity_kb=64))
+    old = MemKernelStore(toks[writer], HASH, None, config=StoreConfig(capacity_kb=64))
     for f in facts:
         old.write_item(f, entities=["x"])
     old.save(tmp_path / "s.mk")
-    new = MemKernelStore.from_file(tmp_path / "s.mk", api_stack()[0], HASH, None)
+    new = MemKernelStore.from_file(tmp_path / "s.mk", toks[reader], HASH, None)
     assert [i["text"] for i in new.active_items()] == [i["text"] for i in old.active_items()] == facts
     assert new.snapshot_hash() == old.snapshot_hash()
 
