@@ -12,6 +12,7 @@ import type { GenerateOptions, LlmResolvedModelInfo, MessageSource, StreamChunk,
 import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { vi } from 'vitest'
+import { identityProof, PROOF_MARKER } from '../src/client.ts'
 import * as plugin from '../src/index.ts'
 
 export function reply(text: string): StreamChunk[] {
@@ -62,6 +63,7 @@ export interface Call {
 /** A stand-in for `memkernel serve`; `answer` may be replaced by a test. */
 export async function fakeService() {
   const log: Call[] = []
+  let identity: ((nonce: string) => { status: number; body: object }) | undefined
   const service = {
     log,
     of: (path: string) => log.filter(call => call.path === path).map(call => call.body),
@@ -70,6 +72,13 @@ export async function fakeService() {
     failing: false,
     status: 200,
     hang: false,
+    /** Everything received, as sent. */
+    raw: [] as string[],
+    /** Answers `/v1/identity` like a service that has the token, from the moment it is called. */
+    proveIdentity(answer = (nonce: string): object => ({ proof: identityProof('secret', service.port, nonce) }), status = 200) {
+      writeFileSync(join(service.dataDir, PROOF_MARKER), '')
+      identity = nonce => ({ status, body: answer(nonce) })
+    },
     port: 0,
     dataDir: mkdtempSync(join(tmpdir(), 'dsh-memkernel-')),
     close: () => new Promise<void>((resolve) => {
@@ -82,6 +91,14 @@ export async function fakeService() {
     const chunks: Buffer[] = []
     req.on('data', (chunk: Buffer) => chunks.push(chunk))
     req.on('end', () => {
+      service.raw.push(`${req.method} ${req.url} ${JSON.stringify(req.headers)} ${Buffer.concat(chunks).toString()}`)
+      const { pathname, searchParams } = new URL(req.url!, 'http://127.0.0.1')
+      if (pathname === '/v1/identity') {
+        const answer = identity?.(searchParams.get('nonce')!) ?? { status: 401, body: {} }
+        res.statusCode = answer.status
+        res.end(JSON.stringify(answer.body))
+        return
+      }
       log.push({ path: req.url!, body: JSON.parse(Buffer.concat(chunks).toString()) as Record<string, any> })
       if (service.hang) return
       res.statusCode = req.headers.authorization === 'Bearer secret' ? service.status : 401
