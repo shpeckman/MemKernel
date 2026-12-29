@@ -183,7 +183,8 @@ private:
     double reserve_slot();
     void record(const LLMResponse & resp, const std::string & session_id, const std::string & tag);
     void record_audit(const LLMResponse & resp, const std::string & session_id, const std::string & tag) const;
-    void check_billing(const nlohmann::json & usage);
+    // Returns how a usage object breaks the billing rule, or nothing. After the first violation no request is sent.
+    std::string find_billing_violation(const nlohmann::json & usage);
 
     LLMConfig cfg_;
     std::string base_url_;

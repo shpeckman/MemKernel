@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -32,6 +33,8 @@ namespace mk {
 using json = nlohmann::json;
 
 namespace {
+
+constexpr const char * kTimeoutError = "Timeout was reached";  // the words of libcurl
 
 #ifdef _WIN32
 // ================================================================ Native Windows WinHTTP transport
@@ -54,6 +57,7 @@ std::string wide_to_utf8(const std::wstring & ws) {
 }
 
 std::string win32_error_str(DWORD err) {
+    if (err == ERROR_WINHTTP_TIMEOUT) return kTimeoutError;
     return "WinHTTP error " + std::to_string(static_cast<unsigned long>(err));
 }
 
@@ -133,8 +137,6 @@ constexpr int kCurloptWriteFunction      = 20011;
 constexpr int kCurloptHeaderFunction     = 20079;
 constexpr int kCurloptXferInfoData       = 10057;
 constexpr int kCurloptXferInfoFunction   = 20219;
-constexpr int kCurloptLowSpeedLimit      = 19;
-constexpr int kCurloptLowSpeedTime       = 20;
 constexpr int kCurloptNoProgress         = 43;
 constexpr int kCurloptPost               = 47;
 constexpr int kCurloptPostFieldSize      = 60;
@@ -413,16 +415,33 @@ struct ReplyReader {
             body.append(data, n);
             if (!stream) return true;
             size_t pos = 0;
+            bool heard = false;
             for (size_t nl; error.empty() && (nl = body.find('\n', pos)) != std::string::npos; pos = nl + 1) {
-                read_event(body.substr(pos, nl - pos));
+                heard = read_event(body.substr(pos, nl - pos)) || heard;
             }
             body.erase(0, pos);
+            if (heard) heard_at = monotonic_sec();  // after the callback, whose time is not the server's
             return error.empty();
         } catch (...) {
             failure = std::current_exception();
             return false;
         }
     }
+
+    // Returns why the transfer has to stop now, or nothing. A stream may take any time as long as its events keep
+    // coming; comments that only keep the connection open do not count. Throws nothing: C code calls it.
+    const char * stop_reason(CancelToken & token, double limit_s) {
+        try {
+            if (token.cancelled()) return "cancelled";
+        } catch (...) {
+            failure = std::current_exception();
+            return "stopped";
+        }
+        return monotonic_sec() - heard_at > limit_s ? kTimeoutError : nullptr;
+    }
+
+    // Returns whether the provider has already worked on this reply, so that it is paid for and must not be repeated.
+    bool is_paid() const { return !content.empty() || !usage.empty(); }
 
     // Ends a reply that arrived with a success status, and returns what is wrong with it, or nothing.
     std::string finish() {
@@ -485,31 +504,33 @@ struct ReplyReader {
     std::string finish_reason;
     json usage;
     bool done = false;           // the stream sent its end mark
+    double heard_at = monotonic_sec();  // when the request began, or the last event of a stream arrived
 
 private:
     static constexpr size_t kMaxErrorBody = 4096;
 
     bool complete() const { return done || (!finish_reason.empty() && !(need_usage && usage.empty())); }
 
-    void read_event(const std::string & line) {
-        if (done || !starts_with(line, "data:")) return;
+    // Returns whether the line holds an event.
+    bool read_event(const std::string & line) {
+        if (done || !starts_with(line, "data:")) return false;
         const std::string data = trim(line.substr(5));
-        if (data.empty()) return;
+        if (data.empty()) return false;
         if (data == "[DONE]") {
             done = true;
-            return;
+            return true;
         }
         json event;
         try {
             event = json::parse(data);
         } catch (const json::exception & e) {
             error = std::string("unreadable event in the stream: ") + e.what();
-            return;
+            return true;
         }
         const json & err = field(event, "error");
         if (!err.is_null()) {
             error = "error event in the stream: " + err.dump(-1, ' ', false, json::error_handler_t::replace);
-            return;
+            return true;
         }
         if (field(event, "usage").is_object()) usage = field(event, "usage");
         model = text_or(field(event, "model"), model);
@@ -517,9 +538,10 @@ private:
         const std::string reason = text_or(field(choice, "finish_reason"), "");
         if (!reason.empty()) finish_reason = reason;
         const std::string piece = text_or(field(field(choice, "delta"), "content"), "");
-        if (piece.empty()) return;
+        if (piece.empty()) return true;
         content += piece;
         if (on_delta && *on_delta) (*on_delta)(piece);
+        return true;
     }
 };
 
@@ -558,7 +580,6 @@ HttpResult http_send(const HttpRequest & req, CancelToken & token, ReplyReader &
     const std::wstring headers = build_winhttp_headers(req.headers);
     const int limit_ms = timeout_ms(req);
     const int connect_ms = std::min(kMaxConnectMs, limit_ms);
-    const double end = monotonic_sec() + limit_ms / 1000.0;
 
     WinHttpHandle session(WinHttpOpen(
         agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
@@ -603,17 +624,8 @@ HttpResult http_send(const HttpRequest & req, CancelToken & token, ReplyReader &
 
     char chunk[4096];
     for (DWORD n = 0;;) {
-        try {
-            if (token.cancelled()) {
-                out.error = "cancelled";
-                return out;
-            }
-        } catch (...) {
-            reader.failure = std::current_exception();
-            return out;
-        }
-        if (!reader.stream && monotonic_sec() > end) {
-            out.error = "Timeout was reached";
+        if (const char * reason = reader.stop_reason(token, limit_ms / 1000.0)) {
+            out.error = reason;
             return out;
         }
         if (!WinHttpReadData(request.get(), chunk, sizeof(chunk), &n)) return failed();
@@ -630,7 +642,9 @@ struct CurlTransfer {
     CURL * easy;
     CancelToken & token;
     ReplyReader & reader;
+    double limit_s;
     std::string retry_after;
+    std::string stopped;  // why this side ended the transfer
 };
 
 size_t curl_body_cb(char * ptr, size_t size, size_t nmemb, void * userdata) {
@@ -651,12 +665,10 @@ size_t curl_header_cb(char * ptr, size_t size, size_t nmemb, void * userdata) {
 
 int curl_progress_cb(void * userdata, int64_t, int64_t, int64_t, int64_t) {
     auto & t = *static_cast<CurlTransfer *>(userdata);
-    try {
-        return t.token.cancelled() ? 1 : 0;
-    } catch (...) {
-        t.reader.failure = std::current_exception();
-        return 1;
-    }
+    const char * reason = t.reader.stop_reason(t.token, t.limit_s);
+    if (!reason) return 0;
+    t.stopped = reason;
+    return 1;
 }
 
 HttpResult http_send(const HttpRequest & req, CancelToken & token, ReplyReader & reader) {
@@ -665,8 +677,8 @@ HttpResult http_send(const HttpRequest & req, CancelToken & token, ReplyReader &
     if (!easy) throw LLMRequestError("curl_easy_init failed");
     curl_slist * headers = nullptr;
     for (const auto & h : req.headers) headers = curl.slist_append(headers, h.c_str());
-    CurlTransfer transfer{curl, easy, token, reader, ""};
     const long limit_ms = timeout_ms(req);
+    CurlTransfer transfer{curl, easy, token, reader, limit_ms / 1000.0, "", ""};
 
     curl.easy_setopt(easy, kCurloptUrl, req.url.c_str());
     curl.easy_setopt(easy, kCurloptHttpHeader, headers);
@@ -680,12 +692,8 @@ HttpResult http_send(const HttpRequest & req, CancelToken & token, ReplyReader &
     curl.easy_setopt(easy, kCurloptNoProgress, 0L);
     curl.easy_setopt(easy, kCurloptNoSignal, 1L);
     curl.easy_setopt(easy, kCurloptConnectTimeoutMs, std::min<long>(kMaxConnectMs, limit_ms));
-    if (reader.stream) {
-        curl.easy_setopt(easy, kCurloptLowSpeedLimit, 1L);
-        curl.easy_setopt(easy, kCurloptLowSpeedTime, (limit_ms + 999) / 1000);
-    } else {
-        curl.easy_setopt(easy, kCurloptTimeoutMs, limit_ms);
-    }
+    // The progress callback runs only about once per second, so the limit of a whole reply is kept by libcurl itself.
+    if (!reader.stream) curl.easy_setopt(easy, kCurloptTimeoutMs, limit_ms);
     if (req.body) {
         curl.easy_setopt(easy, kCurloptPost, 1L);
         curl.easy_setopt(easy, kCurloptPostFields, req.body->data());
@@ -696,7 +704,7 @@ HttpResult http_send(const HttpRequest & req, CancelToken & token, ReplyReader &
 
     HttpResult out;
     const int rc = curl.easy_perform(easy);
-    if (rc != kCurleOk) out.error = curl.easy_strerror(rc);
+    if (rc != kCurleOk) out.error = transfer.stopped.empty() ? curl.easy_strerror(rc) : transfer.stopped;
     curl.easy_getinfo(easy, kCurlinfoResponseCode, &out.status);
     curl.slist_free_all(headers);
     curl.easy_cleanup(easy);
@@ -939,13 +947,12 @@ void LLMClient::request(
             can_retry = is_transient(res.status);
         } else {
             const std::string flaw = reader.finish();
-            if (reader.failure) std::rethrow_exception(reader.failure);
             if (flaw.empty()) return;
             error = "bad reply from " + url + ": " + excerpt(flaw, 500);
         }
         if (token.cancelled()) throw stop();
-        // Text that the caller has already seen cannot be taken back, so such a stream is not tried again.
-        if (!can_retry || !reader.content.empty() || attempt >= cfg_.max_retries) throw LLMRequestError(error);
+        // Text that the caller has already seen cannot be taken back, and a paid reply must be counted.
+        if (!can_retry || reader.is_paid() || attempt >= cfg_.max_retries) throw LLMRequestError(error);
         if (!token.wait_for(retry_delay_s(attempt, res.retry_after, cfg_.timeout_s))) throw stop();
     }
 }
@@ -996,14 +1003,15 @@ void LLMClient::record(const LLMResponse & resp, const std::string & session_id,
     record_audit(resp, session_id, tag);
 }
 
-void LLMClient::check_billing(const json & usage) {
-    if (!cfg_.enforce_go_billing) return;
+std::string LLMClient::find_billing_violation(const json & usage) {
+    if (!cfg_.enforce_go_billing) return "";
     try {
         verify_go_billing(usage);
+        return "";
     } catch (const BillingViolationError & e) {
         std::lock_guard<std::mutex> lk(mu_);
         if (billing_violation_.empty()) billing_violation_ = e.what();
-        throw;
+        return e.what();
     }
 }
 
@@ -1056,12 +1064,21 @@ LLMResponse LLMClient::run(const json & messages, const ChatRequestOptions & opt
     try {
         request(chat_url_, &payload, sid, reader);
     } catch (...) {
-        if (!reader.content.empty()) received();
-        throw;
+        if (reader.is_paid()) {
+            const LLMResponse partial = received();
+            if (!partial.raw_usage.empty()) find_billing_violation(partial.raw_usage);
+        }
+        throw;  // what went wrong first is the error to report
     }
-    LLMResponse resp = received();
-    check_billing(resp.raw_usage);
-    if (!mode.stream && !first_choice(reader.reply).is_object()) {
+    const bool has_choice = mode.stream || first_choice(reader.reply).is_object();
+    const bool has_usage = !field(reader.reply, "usage").empty();
+    LLMResponse resp;
+    if (has_choice || has_usage) {
+        resp = received();
+        const std::string violation = find_billing_violation(resp.raw_usage);
+        if (!violation.empty()) throw BillingViolationError(violation);
+    }
+    if (!has_choice) {
         const std::string raw = reader.reply.dump(-1, ' ', false, json::error_handler_t::replace);
         throw LLMRequestError("empty choices in LLM response: " + excerpt(raw, 400));
     }
