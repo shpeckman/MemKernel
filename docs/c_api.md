@@ -134,7 +134,7 @@ Initialize with `mk_model_provider_t prov = mk_model_provider_default();` and ch
 
 ### Async Real-Time Session (`mk_session_t`)
 - `mk_status_t mk_session_create(store_cfg, provider, llm_cfg, ops_cfg, session_cfg, &out_session);`
-- `void mk_session_destroy(mk_session_t * session);` (safe to call even while paused; shuts down gates and joins threads cleanly).
+- `void mk_session_destroy(mk_session_t * session);` (safe to call even while paused; ends the background threads). Turns that are not stored yet are lost and a running memory write is cancelled: call `mk_session_save()` or `mk_session_flush(session, true)` first. No other call on the session may be running or follow.
 - **Real-Time Voice Loop**:
   1. `mk_session_prefetch(sess, partial_text, max_items, token_budget)` — non-blocking speculative recall on ASR partial text (latest-wins coalescing; aborts stale rerank at next `<= 8`-doc chunk boundary).
   2. `mk_session_wait_prefetch(sess)` — optional synchronization point.

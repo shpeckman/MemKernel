@@ -418,6 +418,7 @@ MK_API mk_status_t mk_session_create(
     mk_session_t ** out_session
 );
 
+/* Cancels a running memory write and loses turns that are not stored yet: call mk_session_save() or mk_session_flush(session, true) first. */
 MK_API void mk_session_destroy(mk_session_t * session);
 
 /* Non-blocking read path (never waits on background write/sleep queue). */
