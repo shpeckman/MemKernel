@@ -1,9 +1,7 @@
 {
   "store": {
     "capacity_kb": 128,
-    "m_dense": 32,
     "k_cand": 24,
-    "k_one_hop_reserve": 6,
     "tau_rel": 0.05,
     "read_token_budget": 640,
     "low_water_online": 0.93,
@@ -16,7 +14,6 @@
     "base_url": "https://opencode.ai/inference/go/openai/v1",
     "usage_url": "https://opencode.ai/inference/go/v1/usage",
     "model": "deepseek-v4.1-flash",
-    "fast_model": "deepseek-v4.1-flash-fast",
     "api_key_env": "OPENCODE_API_KEY",
     "reasoning_effort": "none",
     "json_schema_mode": "strict",

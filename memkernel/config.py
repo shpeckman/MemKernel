@@ -1,12 +1,16 @@
 """Unified configuration system for MemKernel (configurable byte budget, pluggable LLMs, persona, prompt & sleep knobs)."""
 from __future__ import annotations
 
+import difflib
 import json
+import numbers
 import os
-from dataclasses import asdict, dataclass, field, replace
+import warnings
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass, field, fields, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union, get_args, get_origin, get_type_hints
 
 from . import common as C
 
@@ -28,6 +32,80 @@ def recommended_k_cand(capacity_kb: int) -> int:
     return 32
 
 
+DEFAULT_CAPACITY_KB = 128
+JSON_SCHEMA_MODES = ("strict", "json_object", "prompt")
+LOCAL_KEY = "EMPTY"  # placeholder for servers that need no key; not a secret
+SECRET_HEADER_WORDS = ("auth", "cookie", "key", "secret", "token")
+
+
+def _unused(default: Any) -> Any:
+    """Declare an option that has no effect any more and exists only so that old files and callers keep working."""
+    return field(default=default, metadata={"unused": True})
+
+
+def _secret(**kwargs: Any) -> Any:
+    """Declare an option whose value must not appear in saved files or error messages."""
+    return field(metadata={"secret": True}, **kwargs)
+
+
+def _fits(value: Any, hint: Any) -> bool:
+    """Return whether a value has the type that an annotation asks for. A bool is not a number."""
+    origin, args = get_origin(hint), get_args(hint)
+    if origin is Union:
+        return any(_fits(value, a) for a in args)
+    if origin is list:
+        return isinstance(value, (list, tuple)) and all(_fits(v, args[0]) for v in value)
+    if origin is dict:
+        return isinstance(value, Mapping) and all(_fits(k, args[0]) and _fits(v, args[1]) for k, v in value.items())
+    if hint in (int, float):
+        return isinstance(value, numbers.Integral if hint is int else numbers.Real) and not isinstance(value, bool)
+    return isinstance(value, (str, os.PathLike) if hint is str else hint)
+
+
+def _unknown(what: str, name: Any, valid: Iterable[str]) -> ValueError:
+    """Return the error for a name that does not exist, with the closest valid names."""
+    names = list(valid)
+    near = difflib.get_close_matches(str(name), names, n=1)
+    return ValueError(f"unknown {what}, " + (f"did you mean {near[0]}?" if near else f"expected one of: {', '.join(names)}"))
+
+
+def _checked_options(section: str, cls: type, options: Any) -> dict[str, Any]:
+    """Return the options of one config section after checking their names and types."""
+    if options is None:
+        return {}
+    if not isinstance(options, Mapping):
+        raise ValueError(f"config section {section} must hold named options, got {type(options).__name__}")
+    hints, meta = get_type_hints(cls), {f.name: f for f in fields(cls)}
+    for name, value in options.items():
+        if name not in hints:
+            raise _unknown(f"option {section}.{name}", name, hints)
+        if not _fits(value, hints[name]):
+            shown = type(value).__name__ if meta[name].metadata.get("secret") else repr(value)
+            raise ValueError(f"{section}.{name} must be of type {meta[name].type}, got {shown}")
+    return dict(options)
+
+
+def _store_sizes(capacity_kb: Optional[int], capacity_bytes: Optional[int], tx_bytes: Optional[int]) -> dict[str, int]:
+    """Return all three sizes of a store, computing those that are None."""
+    if capacity_bytes is None:
+        capacity_bytes = int(DEFAULT_CAPACITY_KB if capacity_kb is None else capacity_kb) * 1024
+    capacity_bytes = int(capacity_bytes)
+    if capacity_kb is not None and int(capacity_kb) != capacity_bytes // 1024:
+        raise ValueError(
+            f"capacity_kb={capacity_kb} and capacity_bytes={capacity_bytes} disagree; give only one of them "
+            f"(with dataclasses.replace, set the other one and tx_bytes to None)"
+        )
+    if capacity_bytes < C.MIN_CAPACITY_BYTES:
+        raise ValueError(
+            f"capacity_bytes={capacity_bytes} below minimum supported budget {C.MIN_CAPACITY_BYTES} (32 KB)"
+        )
+    return {
+        "capacity_kb": capacity_bytes // 1024,
+        "capacity_bytes": capacity_bytes,
+        "tx_bytes": default_tx_bytes(capacity_bytes) if tx_bytes is None else tx_bytes,
+    }
+
+
 DEFAULT_PERSONA_PROMPT = (
     "You are a helpful, direct, natural assistant for both everyday conversation and software engineering."
 )
@@ -35,13 +113,16 @@ DEFAULT_PERSONA_PROMPT = (
 
 @dataclass
 class StoreConfig:
-    """Configurable fixed-byte 5-zone semantic paging store configuration."""
+    """Configurable fixed-byte 5-zone semantic paging store configuration.
 
-    capacity_kb: int = 128
+    capacity_kb and capacity_bytes are the same size in two units: give one of them, or assign to either later.
+    """
+
+    capacity_kb: Optional[int] = None  # None: DEFAULT_CAPACITY_KB, or what capacity_bytes says
     capacity_bytes: Optional[int] = None
     page_tokens: int = 16
     dim: int = C.EMBED_DIM
-    tx_bytes: Optional[int] = None
+    tx_bytes: Optional[int] = None  # None: computed from the capacity
     # Tuned zone balance multipliers (locked from empirical 32 KB studies)
     index_mult: float = 1.42
     ent_mult: float = 0.95
@@ -61,9 +142,9 @@ class StoreConfig:
     tool_max_chunks: int = 6
     style_max_tokens: int = 60
     # Retrieval & recognition gate knobs
-    m_dense: int = 24
+    m_dense: int = _unused(24)
     k_cand: int = 24
-    k_one_hop_reserve: int = 6
+    k_one_hop_reserve: int = _unused(6)
     use_one_hop: bool = True
     use_reranker: bool = True
     use_tier_eviction: bool = True
@@ -85,25 +166,20 @@ class StoreConfig:
     verify_every_op: bool = True
 
     def __post_init__(self) -> None:
-        if self.capacity_bytes is None:
-            self.capacity_bytes = int(self.capacity_kb) * 1024
-        else:
-            self.capacity_bytes = int(self.capacity_bytes)
-            self.capacity_kb = self.capacity_bytes // 1024
-        if self.capacity_bytes < C.MIN_CAPACITY_BYTES:
-            raise ValueError(
-                f"capacity_bytes={self.capacity_bytes} below minimum supported budget "
-                f"{C.MIN_CAPACITY_BYTES} (32 KB)"
-            )
-        if self.tx_bytes is None:
-            self.tx_bytes = default_tx_bytes(self.capacity_bytes)
+        self.__dict__.update(_store_sizes(self.capacity_kb, self.capacity_bytes, self.tx_bytes))
         if self.k_cand < 1:
             raise ValueError(f"k_cand={self.k_cand} must be >= 1")
-        if self.k_one_hop_reserve < 0 or (self.k_cand > 1 and self.k_one_hop_reserve >= self.k_cand):
-            raise ValueError(
-                f"k_one_hop_reserve={self.k_one_hop_reserve} must be in [0, k_cand-1] "
-                f"(k_cand={self.k_cand}); scale k_one_hop_reserve with k_cand so 1-hop cannot crowd out dense recall."
-            )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Set an option; the capacity in the other unit and a computed tx_bytes follow a new capacity."""
+        if name not in ("capacity_kb", "capacity_bytes", "tx_bytes") or "tx_bytes" not in self.__dict__:
+            super().__setattr__(name, value)  # another option, or the constructor is still at work
+        elif name == "tx_bytes":
+            self.__dict__.update(_store_sizes(None, self.capacity_bytes, value))
+        elif value is not None:
+            computed = self.tx_bytes == default_tx_bytes(self.capacity_bytes)
+            sizes = {"capacity_kb": None, "capacity_bytes": None, name: value}
+            self.__dict__.update(_store_sizes(**sizes, tx_bytes=None if computed else self.tx_bytes))
 
 
 # What each provider needs that differs from the defaults of LLMConfig.
@@ -121,13 +197,12 @@ PROVIDERS: dict[str, dict[str, Any]] = {
         "base_url": "https://opencode.ai/inference/go/openai/v1",
         "usage_url": "https://opencode.ai/inference/go/v1/usage",
         "model": "deepseek-v4.1-flash",
-        "fast_model": "deepseek-v4.1-flash-fast",
         "api_key_env": "OPENCODE_API_KEY",
         "reasoning_effort": "none",
         "enforce_go_billing": True,
     },
-    "llama_cpp": {"base_url": "http://127.0.0.1:8080/v1", "model": "local-model", "api_key": "EMPTY"},
-    "vllm": {"base_url": "http://127.0.0.1:8000/v1", "model": "Qwen/Qwen2.5-32B-Instruct", "api_key": "EMPTY"},
+    "llama_cpp": {"base_url": "http://127.0.0.1:8080/v1", "model": "local-model", "api_key": LOCAL_KEY},
+    "vllm": {"base_url": "http://127.0.0.1:8000/v1", "model": "Qwen/Qwen2.5-32B-Instruct", "api_key": LOCAL_KEY},
     "mock": {"model": "mock-llm"},
 }
 # Fields of LLMConfig that say how to send requests, not to whom.
@@ -143,18 +218,18 @@ class LLMConfig:
     provider: str = "openai_compatible"  # one of PROVIDERS
     base_url: str = "https://api.openai.com/v1"
     model: str = "deepseek-flash"
-    fast_model: Optional[str] = None
-    api_key: Optional[str] = None
+    fast_model: Optional[str] = _unused(None)
+    api_key: Optional[str] = _secret(default=None)
     api_key_env: str = "OPENAI_API_KEY"
     # Optional provider parameters
     reasoning_effort: Optional[str] = None  # e.g. "none" for reasoning models supporting effort=none
-    json_schema_mode: str = "strict"        # strict | json_object | prompt
-    extra_headers: dict[str, str] = field(default_factory=dict)
+    json_schema_mode: str = "strict"        # one of JSON_SCHEMA_MODES
+    extra_headers: dict[str, str] = _secret(default_factory=dict)
     user_agent: str = "memkernel/1.0"
     timeout_s: float = 90.0
     max_retries: int = 4
     min_interval_s: float = 0.02
-    use_cache: bool = True
+    use_cache: bool = False  # keeps every reply, and so the facts in it, as readable files in cache_dir
     cache_dir: str = ".memkernel_cache/llm"
     audit_path: Optional[str] = ".memkernel_cache/llm_audit.jsonl"
     default_session_id: str = "memkernel-default"
@@ -166,6 +241,9 @@ class LLMConfig:
         self.provider = (self.provider or "openai_compatible").strip().lower()
         if self.provider not in PROVIDERS:
             raise ValueError(f"unknown LLM provider {self.provider!r}, expected one of: {', '.join(PROVIDERS)}")
+        if self.json_schema_mode.lower() not in JSON_SCHEMA_MODES:
+            raise ValueError(
+                f"unknown llm.json_schema_mode {self.json_schema_mode!r}, expected one of: {', '.join(JSON_SCHEMA_MODES)}")
 
     @classmethod
     def for_provider(cls, provider: str, **given: Any) -> "LLMConfig":
@@ -194,7 +272,7 @@ class RetrievalConfig:
     cache_dir: str = ".memkernel_cache/retrieval"
     # For backend == "openai_api" (no local GPU required)
     embed_api_base_url: Optional[str] = None
-    embed_api_key: Optional[str] = None
+    embed_api_key: Optional[str] = _secret(default=None)
     embed_api_key_env: str = "OPENAI_API_KEY"
     embed_api_model: str = "text-embedding-3-small"
     rerank_enabled: bool = True
@@ -231,7 +309,7 @@ class SessionConfig:
     """Persona, prompt budget, sliding window, auto-sleep, and multi-arm comparison knobs."""
 
     arm: str = "memkernel"  # memkernel | nomem | lru_rag | full_context
-    model: Optional[str] = None
+    model: Optional[str] = None  # None: llm.model
     persona_prompt: str = DEFAULT_PERSONA_PROMPT
     persona_prompt_file: Optional[str] = None
     caller_system: str = ""
@@ -253,7 +331,7 @@ class SessionConfig:
     auto_sleep_min_turns: int = 40
     auto_sleep_pressure: float = 0.85
     auto_sleep_idle_seconds: float = 0.0
-    auto_sleep_async: bool = False
+    auto_sleep_async: bool = _unused(False)
     # Baseline arm parameters (for lru_rag comparison)
     lru_top_k: int = 8
     lru_token_budget: int = 512
@@ -301,9 +379,15 @@ class MemKernelConfig:
             )
 
     def to_dict(self) -> dict[str, Any]:
+        """Return all options as plain data, API keys included, for `from_dict`."""
         return asdict(self)
 
     def to_file(self, path: Path | str) -> None:
+        """Write the options to a JSON or YAML file that can be edited and shared: it holds no API keys."""
+        data, left_out = self._shareable()
+        if left_out:
+            warnings.warn(f"not written to {path}: {', '.join(left_out)}. Set the key in the environment variable that "
+                          f"api_key_env or embed_api_key_env names", stacklevel=2)
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         if p.suffix.lower() in (".yaml", ".yml"):
@@ -311,29 +395,61 @@ class MemKernelConfig:
                 import yaml
             except ImportError as e:
                 raise RuntimeError("PyYAML is required to write YAML configs (`pip install pyyaml`).") from e
-            p.write_text(yaml.safe_dump(self.to_dict(), sort_keys=False, allow_unicode=True), encoding="utf-8")
+            p.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
         else:
-            C.write_json(p, self.to_dict())
+            C.write_json(p, data)
+
+    def _shareable(self) -> tuple[dict[str, Any], list[str]]:
+        """Return the options without secrets, computed sizes and unused options, and the names of the secrets."""
+        data, left_out = self.to_dict(), []
+        for section, options in data.items():
+            for f in fields(getattr(self, section)):
+                value = options[f.name]
+                if f.metadata.get("unused"):
+                    del options[f.name]
+                elif f.metadata.get("secret") and isinstance(value, dict):
+                    hidden = [k for k in value if any(word in k.lower() for word in SECRET_HEADER_WORDS)]
+                    left_out += [f"{section}.{f.name}[{k!r}]" for k in hidden]
+                    options[f.name] = {k: v for k, v in value.items() if k not in hidden}
+                elif f.metadata.get("secret") and value and value != LOCAL_KEY:
+                    left_out.append(f"{section}.{f.name}")
+                    options[f.name] = None
+        store = data["store"]
+        if store["tx_bytes"] == default_tx_bytes(store["capacity_bytes"]):
+            del store["tx_bytes"]
+        if store["capacity_bytes"] == store["capacity_kb"] * 1024:
+            del store["capacity_bytes"]
+        return data, left_out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "MemKernelConfig":
-        data = dict(data or {})
-        store_d = dict(data.get("store") or {})
-        # Allow top-level shorthand capacity_kb
-        if "capacity_kb" in data and "capacity_kb" not in store_d and "capacity_bytes" not in store_d:
-            store_d["capacity_kb"] = data["capacity_kb"]
-        llm_d = dict(data.get("llm") or {})
+        """Build a config from plain data. Unknown names and values of the wrong type raise a ValueError.
+
+        Names at the top level that start with `_` or `$` are comments.
+        """
+        if not isinstance(data or {}, Mapping):
+            raise ValueError(f"a config must hold named sections, got {type(data).__name__}")
+        data = {k: v for k, v in (data or {}).items() if not str(k).startswith(("_", "$"))}
+        capacity_kb = data.pop("capacity_kb", None)  # shorthand for store.capacity_kb
+        sections = get_type_hints(cls)
+        for name in data:
+            if name not in sections:
+                raise _unknown(f"config section {name}", name, sections)
+        given = {name: _checked_options(name, section, data.get(name)) for name, section in sections.items()}
+        if capacity_kb is not None:
+            if given["store"].setdefault("capacity_kb", capacity_kb) != capacity_kb:
+                raise ValueError(f"capacity_kb={capacity_kb} and store.capacity_kb={given['store']['capacity_kb']} disagree")
+            _checked_options("store", StoreConfig, given["store"])
         # A file that names no address means the provider's own. Another address says nothing about key or model.
-        own_address = llm_d.get("base_url", LLMConfig.base_url) == LLMConfig.base_url
-        make_llm = partial(LLMConfig.for_provider, llm_d.pop("provider", LLMConfig.provider)) if own_address else LLMConfig
-        return cls(
-            store=StoreConfig(**store_d),
-            llm=make_llm(**llm_d),
-            retrieval=RetrievalConfig(**dict(data.get("retrieval") or {})),
-            ops=OpsConfig(**dict(data.get("ops") or {})),
-            session=SessionConfig(**dict(data.get("session") or {})),
-            docs=DocsConfig(**dict(data.get("docs") or {})),
-        )
+        llm = given["llm"]
+        if llm.get("base_url", LLMConfig.base_url) == LLMConfig.base_url:
+            sections["llm"] = partial(LLMConfig.for_provider, llm.pop("provider", LLMConfig.provider))
+        cfg = cls(**{name: make(**given[name]) for name, make in sections.items()})
+        unused = [f"{name}.{f.name}" for name in given for f in fields(getattr(cfg, name))
+                  if f.metadata.get("unused") and getattr(getattr(cfg, name), f.name) != f.default]
+        if unused:
+            warnings.warn(f"options without effect, remove them from the config: {', '.join(unused)}", FutureWarning, stacklevel=2)
+        return cfg
 
     @classmethod
     def from_file(cls, path: Path | str) -> "MemKernelConfig":
@@ -355,9 +471,7 @@ class MemKernelConfig:
         k_cand = recommended_k_cand(capacity_kb)
         store = StoreConfig(
             capacity_kb=capacity_kb,
-            m_dense=k_cand,
             k_cand=k_cand,
-            k_one_hop_reserve=4 if capacity_kb <= 48 else (6 if capacity_kb < 128 else 8),
             read_token_budget=320 if capacity_kb <= 48 else (512 if capacity_kb < 128 else 640),
         )
         llm = LLMConfig.for_provider(provider)
@@ -367,13 +481,12 @@ class MemKernelConfig:
             sleep_max_clusters=12 if capacity_kb <= 256 else 20,
         )
         session = SessionConfig(
-            model=llm.model,
             max_recalled_items=8 if capacity_kb <= 48 else (12 if capacity_kb < 128 else 14),
             read_token_budget=320 if capacity_kb <= 48 else (512 if capacity_kb < 128 else 640),
             auto_sleep_min_turns=24 if capacity_kb <= 48 else 40,
             auto_sleep_pressure=0.85,
         )
-        retrieval = RetrievalConfig(backend="cpu_hash" if provider == "mock" else "llama_cpp")
+        retrieval = RetrievalConfig(backend="cpu_hash" if llm.provider == "mock" else "llama_cpp")
         return cls(store=store, llm=llm, retrieval=retrieval, ops=ops, session=session)
 
     def apply_env_overrides(self) -> "MemKernelConfig":
