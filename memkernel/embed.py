@@ -59,7 +59,7 @@ def trunc_renorm(x: np.ndarray, dim: int) -> np.ndarray:
 
 
 def resolve_gguf_path(spec: str) -> Path:
-    """Resolve a GGUF file path across explicit paths, MEMKERNEL_MODEL_DIR, OS cache dirs, and data/models."""
+    """Resolve a GGUF file path across explicit paths, MEMKERNEL_MODEL_DIR, ~/.cache/memkernel/models, and data/models."""
     p = Path(spec).expanduser()
     if p.is_file():
         return p.resolve()
@@ -67,9 +67,6 @@ def resolve_gguf_path(spec: str) -> Path:
     env_dir = os.environ.get("MEMKERNEL_MODEL_DIR", "").strip()
     if env_dir:
         candidates.append(Path(env_dir).expanduser() / spec)
-    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-    if local_app_data:
-        candidates.append(Path(local_app_data) / "memkernel" / "models" / spec)
     candidates.append(Path.home() / ".cache" / "memkernel" / "models" / spec)
     candidates.append(Path(__file__).resolve().parent.parent / "data" / "models" / spec)
     candidates.append(Path.cwd() / "data" / "models" / spec)

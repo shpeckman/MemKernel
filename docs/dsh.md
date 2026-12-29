@@ -4,7 +4,7 @@ This gives [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (
 
 There are two parts: `memkernel serve`, a small service on your computer that owns the memory files, and a dsh plugin in [`integrations/dsh`](../integrations/dsh).
 
-Tested with dsh 0.3.0-rc.4, 0.3.0-rc.5 and 0.4.0-alpha.1 on Windows 11. dsh is a developer preview, so the plugin only accepts dsh 0.3.x and 0.4.x.
+Tested on Linux with dsh 0.4.0-rc.1. dsh is a developer preview, so the plugin only accepts dsh 0.3.x and 0.4.x.
 
 ## 1. Start the service
 
@@ -78,11 +78,7 @@ The [plugin README](../integrations/dsh/README.md#settings) lists all of them. F
 
 ## Files
 
-| System | Folder |
-|---|---|
-| Windows | `%LOCALAPPDATA%\memkernel\serve` |
-| macOS | `~/Library/Application Support/memkernel/serve` |
-| Linux | `~/.local/share/memkernel/serve` |
+The service keeps its files in `~/.local/share/memkernel/serve`, or in `$XDG_DATA_HOME/memkernel/serve` if that variable is set.
 
 It holds one `.npz` file per project (128 KB of memory each) and the access token, readable only by you. To forget a project, stop the service and delete its file. To move the folder, set `MEMKERNEL_DATA_DIR` for both the service and dsh.
 
@@ -93,7 +89,7 @@ If the service is down or slow, dsh works as usual without memory and prints one
 | Warning | What to do |
 |---|---|
 | `cannot reach MemKernel`, `no MemKernel token` | Start `memkernel serve`. |
-| `did not answer within 8000 ms` | Raise `timeoutMs`. On a CPU, use the Q8_0 models; an NVIDIA GPU or an Apple silicon Mac is much faster. |
+| `did not answer within 8000 ms` | Raise `timeoutMs`. On a CPU, use the Q8_0 models; an NVIDIA GPU is much faster. |
 | `token mismatch` | `dataDir` or `port` in the settings belongs to another service. |
 | `cannot store new memories` | The extraction model fails, often because of a missing API key. |
 

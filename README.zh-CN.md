@@ -26,7 +26,7 @@
 - **换个窗口，又得从头交代。** 个人偏好和项目规则跨对话保留。
 - **昨天刚纠正，今天又犯。** 新决定会盖掉旧决定，工具输出改不了你定的规则。
 
-C++ 编写，不用数据库，不用 PyTorch。Windows 和 Linux 都能跑，纯 CPU 或 NVIDIA 显卡都行；Apple 芯片的 Mac 可以从源码编译（Metal），没有预编译包。支持 DeepSeek、OpenAI 兼容接口、llama.cpp 和 vLLM，记忆库可以从 32 KB 配到 4 MB。
+C++ 编写，不用数据库，不用 PyTorch。在 x86-64 Linux 上运行，纯 CPU 或 NVIDIA 显卡都行。支持 DeepSeek、OpenAI 兼容接口、llama.cpp 和 vLLM，记忆库可以从 32 KB 配到 4 MB。
 
 大家都在卷更大的上下文，我们反着来：128 KB。是 KB，不是 Token。
 
@@ -98,7 +98,7 @@ MemKernel 把记忆当成操作系统来管：记忆库是一块固定大小的�
 
 ### 速度
 
-RTX 5080 笔记本，Windows 11，`Q8_0` 模型：调出 8 条记忆 35.8 毫秒，16 条 55.0 毫秒，命中预取约 0.2 毫秒，两个模型共占 1.71 GB 显存。
+RTX 5080 笔记本，WSL2，`Q8_0` 模型：调出 8 条记忆 40.6 毫秒，16 条 58.3 毫秒，命中预取约 0.15 毫秒，两个模型共占 1.71 GB 显存。
 
 分项数据和测试方法见[英文 README](README.md#official-benchmark-results-v100--ring-0-engine-strict-128-kb-deepseek-v41-flash)，与其他记忆系统的对比见 [`docs/industry_comparison.md`](docs/industry_comparison.md)（英文）。
 
@@ -108,28 +108,22 @@ RTX 5080 笔记本，Windows 11，`Q8_0` 模型：调出 8 条记忆 35.8 毫秒
 
 ### 1. 安装
 
-预编译包适用于 Python 3.12，不用装编译器。Windows 和 Linux 版用纯 CPU（x86-64 需要 AVX2），macOS 请从源码编译：
+预编译包适用于 Linux x86_64 和 Python 3.12，用纯 CPU（需要 AVX2），不用装编译器：
 
 ```bash
-# Windows x64
-pip install https://github.com/shpeckman/MemKernel/releases/download/v1.4.0/memkernel-1.4.0-cp312-cp312-win_amd64.whl
-
-# Linux x86_64（glibc 2.39+，即 Ubuntu 24.04+）
+# 需要 glibc 2.39+，即 Ubuntu 24.04+
 pip install https://github.com/shpeckman/MemKernel/releases/download/v1.4.0/memkernel-1.4.0-cp312-cp312-linux_x86_64.whl
-
-# Linux ARM64（ARMv8.2，要有 dot product 和 FP16 指令；glibc 2.39+）
-pip install https://github.com/shpeckman/MemKernel/releases/download/v1.4.0/memkernel-1.4.0-cp312-cp312-linux_aarch64.whl
 
 # 验证安装
 memkernel layout --kb 32 128 512 1024
 memkernel audit
 ```
 
-要嵌入 C/C++/Rust 程序，到 [Release 页面](https://github.com/shpeckman/MemKernel/releases/tag/v1.4.0)下载对应的 SDK 包。v1.4.0 没有预编译的 CUDA 包，要用 NVIDIA 显卡加速请从源码编译，或使用原项目的 [v1.2.1 CUDA 包](https://github.com/flufy3d/MemKernel/releases/tag/v1.2.1)。从源码编译需要 [`flufy3d/llama.cpp`](https://github.com/flufy3d/llama.cpp) 分支，步骤见[英文 README](README.md#1a-native-windows-msvc-2022--cuda--ninja--zero-wsl-dependency)，Mac 看 [1C 节](README.md#1c-macos-on-apple-silicon-metal--ninja)。
+要嵌入 C/C++/Rust 程序，到 [Release 页面](https://github.com/shpeckman/MemKernel/releases/tag/v1.4.0)下载 SDK 包。v1.4.0 没有预编译的 CUDA 包，要用 NVIDIA 显卡加速请从源码编译，或使用原项目的 [v1.2.1 CUDA 包](https://github.com/flufy3d/MemKernel/releases/tag/v1.2.1)。从源码编译需要 [`flufy3d/llama.cpp`](https://github.com/flufy3d/llama.cpp) 分支，步骤见[英文 README](README.md#1-build-from-source-gccclang--cuda--ninja)。
 
 ### 2. 放好模型
 
-需要两个本地模型，一共约 1.3 GB。直接下载转换好的 Q8 版（Windows 上把 `curl` 换成 `curl.exe`）：
+需要两个本地模型，一共约 1.3 GB。直接下载转换好的 Q8 版：
 
 ```bash
 curl -L -o qwen3-embedding-0.6b-q8_0.gguf https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf
@@ -139,8 +133,7 @@ curl -L -o qwen3-reranker-0.6b-q8_0.gguf https://huggingface.co/ggml-org/Qwen3-R
 文件名不要改，放进下面任一位置：
 
 - 环境变量 `MEMKERNEL_MODEL_DIR` 指向的目录
-- Windows：`%LOCALAPPDATA%\memkernel\models`
-- Linux：`~/.cache/memkernel/models`
+- `~/.cache/memkernel/models`
 - 仓库里的 `data/models`
 
 默认就用 Q8。BF16 版大一倍，要自己用 llama.cpp 的 `convert_hf_to_gguf.py` 从原版模型转换；只有跑分配置还用它，因为公布的分数是用 BF16 测的。两种只装了一种时，会自动用已有的那种并给出提示。以前存下的记忆库两种都能用。

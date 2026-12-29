@@ -13,14 +13,13 @@ from __future__ import annotations
 
 import argparse
 import copy
+import fcntl
 import hashlib
 import hmac
 import json
 import os
 import secrets
 import signal
-import socket
-import subprocess
 import sys
 import threading
 import time
@@ -55,27 +54,13 @@ def default_data_dir() -> Path:
     env = os.environ.get("MEMKERNEL_DATA_DIR", "").strip()
     if env:
         return Path(env).expanduser()
-    if sys.platform == "win32":
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    elif sys.platform == "darwin":
-        base = Path.home() / "Library" / "Application Support"
-    else:
-        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
     return base / "memkernel" / "serve"
 
 
 def _restrict_to_user(path: Path) -> None:
     """Leave the current user as the only one with access, or raise."""
-    if sys.platform != "win32":
-        path.chmod(0o700 if path.is_dir() else 0o600)
-        return
-    system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-    who = subprocess.run([str(system32 / "whoami.exe"), "/user", "/fo", "csv", "/nh"], capture_output=True, check=True)
-    sid = who.stdout.decode("ascii", "ignore").strip().split('"')[-2]
-    grant = f"*{sid}:(OI)(CI)F" if path.is_dir() else f"*{sid}:F"
-    subprocess.run(
-        [str(system32 / "icacls.exe"), str(path), "/inheritance:r", "/grant:r", grant], capture_output=True, check=True,
-    )
+    path.chmod(0o700 if path.is_dir() else 0o600)
 
 
 def prepare_data_dir(path: Path) -> Path:
@@ -91,7 +76,7 @@ def load_or_create_token(data_dir: Path) -> str:
         os.close(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600))
         _restrict_to_user(path)  # before the secret is written
         path.write_text(secrets.token_urlsafe(32), encoding="ascii")
-    elif sys.platform != "win32":
+    else:
         _restrict_to_user(path)
     return path.read_text(encoding="ascii").strip()
 
@@ -105,13 +90,7 @@ def lock_data_dir(data_dir: Path):
     """Take the OS lock that makes this process the only owner. The OS drops it even after a crash."""
     handle = open(data_dir / "lock", "a+b")
     try:
-        if sys.platform == "win32":
-            import msvcrt
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         handle.close()
         raise RuntimeError(f"another memkernel serve already owns {data_dir}") from None
@@ -309,14 +288,7 @@ class Project:
         self.session.save(tmp)
         with open(tmp, "rb+") as f:
             os.fsync(f.fileno())
-        for attempt in range(5):
-            try:
-                os.replace(tmp, self.path)
-                break
-            except PermissionError:  # Windows: a virus scanner or indexer has the file open
-                if attempt == 4:
-                    raise
-                time.sleep(0.1 * (attempt + 1))
+        os.replace(tmp, self.path)
         self.dirty = False
         self.last_saved_at = C.now()
         if not self.queue:
@@ -462,12 +434,6 @@ def _count(body: dict[str, Any], name: str, default: int = 8, limit: int = 100) 
 # ================================================================== HTTP
 class _Server(ThreadingHTTPServer):
     daemon_threads = False  # server_close() waits for running requests before the stores are closed
-    allow_reuse_address = sys.platform != "win32"
-
-    def server_bind(self) -> None:
-        if sys.platform == "win32":  # nobody else may bind the same port and collect tokens
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
 
 
 def make_server(service: MemoryService, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
@@ -534,7 +500,7 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
 
 
 def run(args: argparse.Namespace) -> int:
-    os.umask(0o077)  # POSIX: stores are readable by this user only, also in an existing --data-dir
+    os.umask(0o077)  # stores are readable by this user only, also in an existing --data-dir
     if args.config:
         cfg = MemKernelConfig.from_file(args.config)
     else:
@@ -547,10 +513,10 @@ def run(args: argparse.Namespace) -> int:
     def _stop(*_: Any) -> None:
         raise KeyboardInterrupt
 
-    stop_signals = [getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGBREAK") if hasattr(signal, n)]
+    stop_signals = (signal.SIGINT, signal.SIGTERM)
     try:
         service = MemoryService(cfg, args.data_dir or default_data_dir(), commit_delay=args.commit_delay)
-    except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
+    except (RuntimeError, OSError) as e:
         print(f"memkernel serve: {e}", file=sys.stderr)
         return 1
     try:

@@ -1,20 +1,16 @@
-# MemKernel C11 API & Dual-Platform Embedding Guide (`libmemkernel` / `memkernel.dll`)
+# MemKernel C11 API & Embedding Guide (`libmemkernel.so`)
 
-MemKernel provides a stable, pure-C11 ABI ([`include/memkernel.h`](../include/memkernel.h)) that builds natively on **Windows (MSVC + CUDA + WinHTTP)** and **Linux / WSL2 (GCC/Clang + CUDA + libcurl)** with **zero third-party runtime DLL dependencies** (compression uses vendored `miniz`, HTTP/HTTPS/SSE uses native WinHTTP on Windows and `dlopen("libcurl.so.4")` on Linux):
+MemKernel provides a stable, pure-C11 ABI ([`include/memkernel.h`](../include/memkernel.h)) that builds on **x86-64 Linux** with GCC or Clang, for the CPU or CUDA. Compression uses vendored `miniz`, and HTTP/HTTPS/SSE loads the system's libcurl with `dlopen("libcurl.so.4")`:
 
-- **Zero C++ types** in the public header (verified with MSVC `/std:c11 /W4 /WX` and GCC `-std=c11 -Wall -Wextra -Werror -Wpedantic`).
+- **Zero C++ types** in the public header (verified with GCC `-std=c11 -Wall -Wextra -Werror -Wpedantic`).
 - **Opaque handles** (`mk_store_t *`, `mk_session_t *`), structured status codes (`mk_status_t`), thread-local error messages (`mk_last_error()`), and full exception shielding (no C++ exceptions cross the ABI).
 - **Thread-safe concurrent reads & writes**: multiple readers execute concurrently via `std::shared_mutex` (locks are released during embedding/reranking), while `mk_session_ingest_turn()` executes extraction, partial-omission residual audit, and sleep consolidation on a dedicated background FIFO thread. Sleep embeds its new texts before it takes the store lock, so reads normally wait only while finished changes are applied.
 - **Host-provided models & shared CUDA context**: inject custom host callbacks (`tokenize`/`detokenize`/`embed`/`rerank`), borrow host-loaded `llama_model *` pointers, or let MemKernel load GGUF models directly via `llama.cpp`.
-- **Real-time voice controls**: speculative `prefetch()`, cache-aware `recall()`, cooperative `pause()`/`resume()` yielding GPU every `<= 8` rerank candidates, CUDA stream priority (`MK_GPU_PRIO_LOW`/`NORMAL`/`HIGH`), and Windows/Linux CPU thread affinity (`SetThreadAffinityMask` / `pthread_setaffinity_np`).
+- **Real-time voice controls**: speculative `prefetch()`, cache-aware `recall()`, cooperative `pause()`/`resume()` yielding GPU every `<= 8` rerank candidates, CUDA stream priority (`MK_GPU_PRIO_LOW`/`NORMAL`/`HIGH`), and CPU thread affinity (`pthread_setaffinity_np`).
 
 ---
 
-## 1. Building & Linking (Isolated Windows & Linux Build Trees)
-
-Both platforms share the exact same source tree with completely isolated build directories:
-- `llama.cpp`: `build-memkernel-win` (Windows) vs `build-memkernel` (Linux/WSL)
-- `MemKernel`: `build/win` (Windows) vs `build/linux` (Linux/WSL)
+## 1. Building & Linking
 
 MemKernel requires the [`flufy3d/llama.cpp`](https://github.com/flufy3d/llama.cpp) fork, checked out next to this repo. Upstream llama.cpp lacks the per-context stream-priority API and does not compile. v1.2.1 is built and tested against this commit:
 
@@ -22,46 +18,6 @@ MemKernel requires the [`flufy3d/llama.cpp`](https://github.com/flufy3d/llama.cp
 git clone https://github.com/flufy3d/llama.cpp ../llama.cpp
 git -C ../llama.cpp checkout 1ca68f57cadff1e1a4295f242d2698ec347d2b4a
 ```
-
-### Option 1: Native Windows (MSVC x64 + CUDA + Ninja)
-
-Run from **x64 Native Tools Command Prompt for VS 2022** (or after `vcvars64.bat`) with CUDA Toolkit (`CUDA_PATH`) on `PATH`:
-
-```bat
-:: 1. Build llama.cpp shared libraries (CUDA + AVX2 no-VNNI)
-cmake -S ..\llama.cpp -B ..\llama.cpp\build-memkernel-win -G Ninja ^
-  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON ^
-  -DGGML_CUDA=ON -DGGML_CUDA_GRAPHS=ON -DCMAKE_CUDA_ARCHITECTURES="86;120" ^
-  -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX_VNNI=OFF ^
-  -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_CURL=OFF
-cmake --build ..\llama.cpp\build-memkernel-win --target llama ggml ggml-base ggml-cpu ggml-cuda -j
-
-:: 2. Build memkernel.dll, test_capi.exe, and Python extension (memkernel/_native*.pyd)
-cmake -S cpp -B build\win -G Ninja ^
-  -DCMAKE_BUILD_TYPE=Release ^
-  -DPython_EXECUTABLE=.venv-win\Scripts\python.exe ^
-  -DLLAMA_CPP_DIR=..\llama.cpp ^
-  -DLLAMA_CPP_BUILD_DIR=..\llama.cpp\build-memkernel-win
-cmake --build build\win -j
-
-:: Pure C/C++ embedders without Python or nanobind:
-:: cmake -S cpp -B build\win-nopy -G Ninja -DCMAKE_BUILD_TYPE=Release ^
-::   -DMK_BUILD_PYTHON=OFF ^
-::   -DLLAMA_CPP_DIR=..\llama.cpp -DLLAMA_CPP_BUILD_DIR=..\llama.cpp\build-memkernel-win
-:: cmake --build build\win-nopy --target memkernel test_capi -j
-
-:: 3. Verify pure-C11 ABI test
-set PATH=%CD%\build\win;%CD%\..\llama.cpp\build-memkernel-win\bin;%CUDA_PATH%\bin;%CUDA_PATH%\bin\x64;%PATH%
-build\win\test_capi.exe
-```
-
-Link a Windows C11 host binary:
-
-```bat
-cl /std:c11 /W4 /WX /Iinclude examples\c_embed_example.c build\win\memkernel.lib /Fe:build\win\c_embed_example.exe
-```
-
-### Option 2: Linux / WSL2 (GCC/Clang + CUDA + Ninja)
 
 ```bash
 # 1. Build llama.cpp (with AVX2 no-VNNI for broad CPU compatibility + CUDA SM 86/120)
@@ -85,7 +41,7 @@ cmake --build build/linux -j
 ./build/linux/test_capi
 ```
 
-Link a Linux C11 host binary:
+Link a C11 host binary:
 
 ```bash
 gcc -std=c11 -Wall -Wextra -Werror \
@@ -142,7 +98,7 @@ Initialize with `mk_model_provider_t prov = mk_model_provider_default();` and ch
   4. `mk_session_ingest_turn(sess, user, assistant, tool, day, sleep_on_day_change)` — pushes turn to the background FIFO write worker and returns immediately (`~2 µs`).
   5. `mk_session_pause(sess)` / `mk_session_resume(sess)` / `mk_session_is_paused(sess)` — `pause()` stops new GPU submissions and returns once the current `<= 8`-doc chunk yields the GPU (`~6–9 ms` on GPU).
   6. `mk_session_set_gpu_priority(sess, MK_GPU_PRIO_LOW | MK_GPU_PRIO_NORMAL | MK_GPU_PRIO_HIGH)` — sets CUDA stream priority via llama.cpp's per-context `llama_set_stream_priority` / `llama_get_stream_priority_range` API (cached per-priority CUDA streams, switched with an event without flushing CUDA graphs; no-op on CPU-only builds).
-  7. `mk_session_set_cpu_affinity(sess, cpus, n_cpus, n_threads)` — pins worker, prefetch, and `llama.cpp` `ggml_threadpool` threads to the given CPU core mask (`SetThreadAffinityMask` on Windows, `pthread_setaffinity_np` on Linux).
+  7. `mk_session_set_cpu_affinity(sess, cpus, n_cpus, n_threads)` — pins worker, prefetch, and `llama.cpp` `ggml_threadpool` threads to the given CPU core mask (`pthread_setaffinity_np`).
 - **Lifecycle & Persistence**: `mk_session_drain()`, `mk_session_pending_queue()`, `mk_session_advance_day()`, `mk_session_end_day()`, `mk_session_end_session()`, `mk_session_save()`, `mk_session_load()`, `mk_session_snapshot_hash()`.
 - **Read-Only Inspection**: `double mk_session_pressure(const mk_session_t * session)` (returns `0.0` and sets `mk_last_error` when `session == NULL`; otherwise `session->store().pressure()`), and `mk_status_t mk_session_verify_invariants(const mk_session_t * session)` (validates Store invariants under the Store lock, returning `MK_OK` or `MK_ERR_INVARIANT`).
 - **Non-Day-Advancing Flush**: `mk_status_t mk_session_flush(mk_session_t * session, bool include_window)` enqueues a FIFO worker job that flushes pending writes and (when `include_window == true`) moves the recent turn window into the flush batch, **without** incrementing `cur_day` or triggering sleep consolidation, and blocks until the job completes. `mk_session_end_session()` retains its existing sleep/day-advance behavior.

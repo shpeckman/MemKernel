@@ -319,11 +319,9 @@ def test_stop_signal_writes_queued_turns_and_exits_cleanly(tmp_path):
         "serve.MemoryService = functools.partial(serve.MemoryService, mock_handler=extractor);"
         "sys.exit(main(['serve', '--provider', 'mock', '--port', '0', '--commit-delay', '60', '--data-dir', sys.argv[1]]))"
     )
-    windows = sys.platform == "win32"
     p = subprocess.Popen(
         [sys.executable, "-u", "-c", code, str(tmp_path / "data"), os.path.dirname(__file__)],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0,
     )
     try:
         port = int(re.search(r"http://127\.0\.0\.1:(\d+)", p.stdout.readline())[1])
@@ -333,7 +331,7 @@ def test_stop_signal_writes_queued_turns_and_exits_cleanly(tmp_path):
         conn.request("POST", "/v1/ingest/turn", body=body, headers=headers)
         assert conn.getresponse().read() == b'{"pending": 1}'
         conn.close()
-        p.send_signal(signal.CTRL_BREAK_EVENT if windows else signal.SIGTERM)
+        p.send_signal(signal.SIGTERM)
         out = p.communicate(timeout=30)[0]
     finally:
         p.kill()
@@ -345,11 +343,7 @@ def test_token_file_is_private_and_stable(start, tmp_path):
     c = start()
     token = tmp_path / "data" / "token"
     assert token.read_text() == c.service.token and len(c.service.token) >= 40
-    if sys.platform == "win32":
-        acl = subprocess.run(["icacls", str(token)], capture_output=True).stdout.decode("ascii", "ignore")
-        assert acl.count(":(") == 1  # exactly one entry: the current user
-    else:
-        assert stat.S_IMODE(token.stat().st_mode) == 0o600
+    assert stat.S_IMODE(token.stat().st_mode) == 0o600
     first = c.service.token
     c.stop()
     assert start().service.token == first

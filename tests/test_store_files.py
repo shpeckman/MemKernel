@@ -61,11 +61,10 @@ def test_a_file_opens_without_its_settings(layout: dict, tmp_path: Path):
 
 
 def _library() -> Path:
-    names = [("win", "memkernel.dll"), ("win/Release", "memkernel.dll"), ("macos", "libmemkernel.dylib"), ("linux", "libmemkernel.so")]
-    found = [p for p in (ROOT / "build" / d / n for d, n in names) if p.exists()]
-    if not found:
+    path = ROOT / "build" / "linux" / "libmemkernel.so"
+    if not path.exists():
         pytest.skip("the C library is not built")
-    return found[0]
+    return path
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)

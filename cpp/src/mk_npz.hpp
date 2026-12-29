@@ -24,10 +24,6 @@ NpyArray decode_npy(const uint8_t * buf, size_t len);
 // Returns the CRC-32 that ZIP files use.
 uint32_t crc32_of(const void * data, size_t len);
 
-// Interpret a path as UTF-8 (what Python passes), falling back to the platform's narrow encoding.
-// Without this, Windows decodes it with the ANSI code page and writes non-ASCII paths elsewhere.
-std::filesystem::path path_from_utf8(const std::string & path);
-
 // Write a compressed .npz (ZIP + DEFLATE) file fully compatible with numpy.load().
 void write_npz(const std::string & path, const std::map<std::string, NpyArray> & arrays);
 

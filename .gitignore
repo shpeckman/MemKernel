@@ -9,20 +9,13 @@ __pycache__/
 *$py.class
 *.egg-info/
 .venv/
-.venv-win/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 
-# Native build artifacts (Windows & Linux)
+# Native build artifacts
 *.so
-*.pyd
-*.dll
-*.dylib
-*.lib
-*.exp
-*.pdb
-*.obj
+*.o
 dist/
 build/
 cpp/build/

@@ -15,7 +15,7 @@ from memkernel.docs import DocIndex
 from memkernel.embed import CharTokenizer, HashEmbedder, LexReranker
 from memkernel.llm import MockLLMBackend
 
-pytestmark = pytest.mark.skipif(os.name == "nt" or shutil.which("git") is None, reason="needs git and shell scripts")
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
 DOC = "---\ntitle: Guide\ndescription: How to use it.\n---\n## Use\nCall `old_one` first.\n"
 

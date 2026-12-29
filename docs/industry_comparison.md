@@ -100,11 +100,11 @@
 | 工程与算法维度 | 主流无界记忆框架（Mem0 / Zep / EverMemOS 等） | MemKernel v0.5（Ring-0 内核） |
 |---|---|---|
 | **单用户物理内存 / 存储占用** | $O(N)$ 线性无限增长（LongMemEval-S 通常 **10–50+ MB**） | **$O(1)$ 严格定长 128 KB（`131,023 B`）**，比原始纯文本（~500 KB）还小 **~4×**，比典型向量+图库小 **~80×–300×** |
-| **外部基础设施依赖** | Postgres / Qdrant / Neo4j / 云 API 集群 | **零外部数据库、零 PyTorch、Windows 零第三方 DLL**（单动态库 `memkernel.dll` / `libmemkernel.so` + 单 `.npz` 文件） |
+| **外部基础设施依赖** | Postgres / Qdrant / Neo4j / 云 API 集群 | **零外部数据库、零 PyTorch**（单动态库 `libmemkernel.so` + 单 `.npz` 文件） |
 | **单轮 LLM Prompt 成本** | 2K – 8K+ tokens（Full-Context 25K – 108K） | **1,231 – 1,568 tokens（-95.1% ~ -98.6%）** |
-| **本地端到端召回延迟（RTX 5080 原生 Windows CUDA, Q8_0）** | 云端网络 RTT + 远程检索/图构建（数百 ms ~ 秒级） | **`k=8` 35.8 ms / `k=16` 55.0 ms / Prefetch 命中 0.2 ms**，写入入队 `0.003 ms`，显存仅 **1.71 GB** |
+| **本地端到端召回延迟（RTX 5080, WSL2 CUDA, Q8_0）** | 云端网络 RTT + 远程检索/图构建（数百 ms ~ 秒级） | **`k=8` 40.6 ms / `k=16` 58.3 ms / Prefetch 命中 0.15 ms**，显存仅 **1.71 GB** |
 | **安全隔离与防提示注入** | 普遍无内核级写权限隔离（工具输出与用户指令混写） | **硬件级 `U > T > A` 信任环**（`[T]` 工具/子智能体永远无法覆写 `[U]` 用户规则），32 KB 压测 0 次注入成功 |
-| **状态一致性与可验证性** | 最终一致性、难以回滚 | **8 条物理不变量每步校验 + 原子 Tx 快照/回滚 + 跨平台逐字节一致哈希** |
+| **状态一致性与可验证性** | 最终一致性、难以回滚 | **8 条物理不变量每步校验 + 原子 Tx 快照/回滚 + 逐字节一致哈希** |
 
 ---
 
@@ -126,7 +126,7 @@
 ## 参考数据与复现入口
 
 - v0.5 Ring-0 数学设计与完整实验明细：[`docs/v05_ring0_math.md`](v05_ring0_math.md)
-- 原生 Windows + Linux 双平台构建与 C11 API：[`docs/c_api.md`](c_api.md)
+- 构建与 C11 API：[`docs/c_api.md`](c_api.md)
 - 基准评测适配器（LongMemEval-S / LoCoMo / SWE-Bench-CL）：[`benchmarks/README.md`](../benchmarks/README.md)
 - 关键参考论文：
   - Chhikara et al., *Mem0: Building Production-Ready AI Agents with Scalable Long-Term Memory*, arXiv:2504.19413 (2025)

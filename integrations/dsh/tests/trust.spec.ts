@@ -106,7 +106,7 @@ describe('project identity', () => {
     expect(projectRoot(evil)).toBe(evil)
   })
 
-  it.skipIf(process.platform === 'win32')('is not claimed through symlinks to a real worktree', () => {
+  it('is not claimed through symlinks to a real worktree', () => {
     const base = temp()
     const main = join(base, 'main')
     const linked = join(base, 'linked')
@@ -133,7 +133,6 @@ describe('project identity', () => {
 })
 
 it('finds the data directory like the service does', () => {
-  expect(defaultDataDir({ MEMKERNEL_DATA_DIR: '/x/y' }, 'linux')).toBe('/x/y')
-  expect(defaultDataDir({ LOCALAPPDATA: 'L' }, 'win32')).toBe(join('L', 'memkernel', 'serve'))
-  expect(defaultDataDir({ XDG_DATA_HOME: 'X' }, 'linux')).toBe(join('X', 'memkernel', 'serve'))
+  expect(defaultDataDir({ MEMKERNEL_DATA_DIR: '/x/y' })).toBe('/x/y')
+  expect(defaultDataDir({ XDG_DATA_HOME: 'X' })).toBe(join('X', 'memkernel', 'serve'))
 })

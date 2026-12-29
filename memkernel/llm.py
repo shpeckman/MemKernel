@@ -1,6 +1,6 @@
 """Thin Python wrapper over native C++ OpenAI-compatible LLM client (`libmemkernel`).
 
-All HTTP/HTTPS transport (native WinHTTP on Windows, `libcurl` on Linux), retries/backoff,
+All HTTP/HTTPS transport (`libcurl`), retries/backoff,
 SSE streaming, OpenCode Go billing circuit breaker, SHA-256 disk caching, and JSONL audit
 logging run in C++ (`cpp/src/mk_llm.cpp`).
 """

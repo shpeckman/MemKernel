@@ -13,30 +13,17 @@
 #include <stdexcept>
 #include <thread>
 
-#ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <windows.h>
-#elif defined(__linux__)
-#  include <dlfcn.h>
-#  include <pthread.h>
-#  include <sched.h>
-#elif defined(__APPLE__)
-#  include <sys/sysctl.h>
-#endif
-#if defined(__ARM_NEON) || defined(__aarch64__)
-#  include <arm_neon.h>
-#endif
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sched.h>
 
 namespace mk {
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+constexpr int32_t kEmbedMaxSeqs = 16;  // texts embedded in one batch
 
 double elapsed_ms(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -51,13 +38,6 @@ void quiet_log_cb(enum ggml_log_level level, const char * text, void * user_data
 
 int32_t resolve_threads(int32_t req) {
     if (req > 0) return req;
-#ifdef __APPLE__
-    int32_t pcores = 0;
-    size_t sz = sizeof(pcores);
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &sz, nullptr, 0) == 0 && pcores > 0) {
-        return pcores;
-    }
-#endif
     int32_t hc = static_cast<int32_t>(std::thread::hardware_concurrency());
     if (hc <= 0) return 4;
     return std::max(1, hc);
@@ -210,22 +190,9 @@ std::atomic<int32_t> g_gpu_priority_level{0};
 using TpNewFn = struct ggml_threadpool * (*)(struct ggml_threadpool_params *);
 using TpFreeFn = void (*)(struct ggml_threadpool *);
 
-#ifdef _WIN32
-constexpr const char * kGgmlCpuLib  = "ggml-cpu.dll";
-#else
-constexpr const char * kGgmlCpuLib  = "libggml-cpu.so";
-#endif
+constexpr const char * kGgmlCpuLib = "libggml-cpu.so";
 
 void * resolve_sym_optional(const char * lib_name, const char * sym_name) {
-#ifdef _WIN32
-    if (!lib_name || !sym_name) return nullptr;
-    HMODULE h = GetModuleHandleA(lib_name);
-    if (!h) {
-        h = LoadLibraryA(lib_name);
-    }
-    if (!h) return nullptr;
-    return reinterpret_cast<void *>(GetProcAddress(h, sym_name));
-#elif defined(__linux__)
     void * sym = dlsym(RTLD_DEFAULT, sym_name);
     if (sym) return sym;
     if (lib_name) {
@@ -234,11 +201,6 @@ void * resolve_sym_optional(const char * lib_name, const char * sym_name) {
         if (h) return dlsym(h, sym_name);
     }
     return nullptr;
-#else
-    (void)lib_name;
-    (void)sym_name;
-    return nullptr;
-#endif
 }
 
 struct ggml_threadpool * create_pinned_threadpool(const std::vector<int32_t> & cpus, int32_t n_threads) {
@@ -303,18 +265,6 @@ int32_t get_gpu_priority() {
 }
 
 bool apply_thread_cpu_affinity(std::uintptr_t native_thread_handle, const std::vector<int32_t> & cpus) {
-#ifdef _WIN32
-    if (cpus.empty() || native_thread_handle == 0) return false;
-    DWORD_PTR mask = 0;
-    const int max_bits = static_cast<int>(sizeof(DWORD_PTR) * 8);
-    for (int32_t c : cpus) {
-        if (c >= 0 && c < max_bits) {
-            mask |= (static_cast<DWORD_PTR>(1) << c);
-        }
-    }
-    if (mask == 0) return false;
-    return SetThreadAffinityMask(reinterpret_cast<HANDLE>(native_thread_handle), mask) != 0;
-#elif defined(__linux__)
     if (cpus.empty() || native_thread_handle == 0) return false;
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -327,40 +277,19 @@ bool apply_thread_cpu_affinity(std::uintptr_t native_thread_handle, const std::v
     }
     if (!any) return false;
     return pthread_setaffinity_np(static_cast<pthread_t>(native_thread_handle), sizeof(cpu_set_t), &set) == 0;
-#else
-    (void)native_thread_handle;
-    (void)cpus;
-    return false;
-#endif
 }
 
 float l2_normalize_inplace(float * v, int32_t dim) {
     double sum_sq = 0.0;
-    int32_t i = 0;
-#if defined(__ARM_NEON) || defined(__aarch64__)
-    float32x4_t acc = vdupq_n_f32(0.0f);
-    for (; i + 4 <= dim; i += 4) {
-        float32x4_t x = vld1q_f32(v + i);
-        acc = vfmaq_f32(acc, x, x);
-    }
-    sum_sq = static_cast<double>(vaddvq_f32(acc));
-#endif
-    for (; i < dim; ++i) {
+    for (int32_t i = 0; i < dim; ++i) {
         double x = static_cast<double>(v[i]);
         sum_sq += x * x;
     }
     float norm = static_cast<float>(std::sqrt(sum_sq));
     if (norm > 0.0f) {
         float inv = 1.0f / norm;
-        int32_t j = 0;
-#if defined(__ARM_NEON) || defined(__aarch64__)
-        float32x4_t vinv = vdupq_n_f32(inv);
-        for (; j + 4 <= dim; j += 4) {
-            vst1q_f32(v + j, vmulq_f32(vld1q_f32(v + j), vinv));
-        }
-#endif
-        for (; j < dim; ++j) {
-            v[j] *= inv;
+        for (int32_t i = 0; i < dim; ++i) {
+            v[i] *= inv;
         }
     }
     return norm;
@@ -542,7 +471,7 @@ void LlamaEmbedder::init_context(const LlamaBackendConfig & cfg) {
     cparams.n_ctx = static_cast<uint32_t>(std::max(512, eff_ctx));
     cparams.n_batch = static_cast<uint32_t>(std::max(512, eff_batch));
     cparams.n_ubatch = static_cast<uint32_t>(std::max(512, eff_ubatch));
-    cparams.n_seq_max = 17;  // seq 0 reserved for persistent query prefix on Apple Silicon; 1..16 batch slots
+    cparams.n_seq_max = kEmbedMaxSeqs;
     cparams.n_threads = resolve_threads(cfg.n_threads);
     cparams.n_threads_batch = resolve_threads(cfg.n_threads_batch > 0 ? cfg.n_threads_batch : cfg.n_threads);
     cparams.flash_attn_type = (cfg.n_gpu_layers > 0 && cfg.flash_attn)
@@ -570,11 +499,6 @@ void LlamaEmbedder::init_context(const LlamaBackendConfig & cfg) {
     } else {
         eos_id_ = -1;
     }
-    q_prefix_ids_ = LlamaTokenizer(v).encode(
-        std::string("Instruct: ") + kEmbedQueryTask + "\nQuery:",
-        /*add_special=*/false,
-        /*parse_special=*/false
-    );
 }
 
 void LlamaEmbedder::clear_threadpool_locked() {
@@ -652,23 +576,6 @@ std::vector<int32_t> LlamaEmbedder::tokenize_for_embed(const std::string & text)
     return toks;
 }
 
-void LlamaEmbedder::ensure_query_prefix_locked() {
-    if (q_prefix_warm_ || q_prefix_ids_.empty()) return;
-    llama_memory_clear(llama_get_memory(ctx_), false);
-    llama_batch_ext_clear(batch_);
-    const int32_t P = static_cast<int32_t>(q_prefix_ids_.size());
-    for (int32_t p = 0; p < P; ++p) {
-        int32_t bi = llama_batch_ext_add_token(batch_, /*seq_id=*/0, q_prefix_ids_[static_cast<size_t>(p)]);
-        if (bi < 0) return;
-        llama_pos pos = p;
-        llama_batch_ext_set_pos(batch_, bi, &pos);
-        llama_batch_ext_set_output_embd(batch_, bi, p == P - 1);
-    }
-    if (llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch_) == 0) {
-        q_prefix_warm_ = true;
-    }
-}
-
 std::vector<float> LlamaEmbedder::embed_full(
     const std::vector<std::string> & texts,
     bool is_query,
@@ -682,44 +589,6 @@ std::vector<float> LlamaEmbedder::embed_full(
     std::vector<float> out(texts.size() * static_cast<size_t>(full_dim_), 0.0f);
     llama_memory_t mem = llama_get_memory(ctx_);
 
-#ifdef __APPLE__
-    // Apple Silicon Metal fast path: keep static query instruction prefix warm in seq 0
-    // (~18 tokens skipped per query) and avoid right-padding since Metal does not use CUDA Graphs.
-    if (is_query && texts.size() == 1 && !q_prefix_ids_.empty()) {
-        std::string q = std::string("Instruct: ") + kEmbedQueryTask + "\nQuery:" + texts[0];
-        auto full_toks = tokenize_for_embed(q);
-        if (full_toks.size() > q_prefix_ids_.size() &&
-            std::equal(q_prefix_ids_.begin(), q_prefix_ids_.end(), full_toks.begin()) &&
-            static_cast<int32_t>(full_toks.size()) <= static_cast<int32_t>(llama_n_ctx(ctx_)) - 16) {
-            ScopedGpuChunk chunk_guard(gate, abort_check);
-            ensure_query_prefix_locked();
-            if (q_prefix_warm_) {
-                const int32_t P = static_cast<int32_t>(q_prefix_ids_.size());
-                const int32_t tail_len = static_cast<int32_t>(full_toks.size()) - P;
-                llama_memory_seq_rm(mem, 1, -1, -1);
-                llama_memory_seq_cp(mem, /*src=*/0, /*dst=*/1, /*p0=*/0, /*p1=*/P);
-                llama_batch_ext_clear(batch_);
-                for (int32_t j = 0; j < tail_len; ++j) {
-                    int32_t bi = llama_batch_ext_add_token(batch_, /*seq_id=*/1, full_toks[static_cast<size_t>(P + j)]);
-                    if (bi < 0) throw std::runtime_error("LlamaEmbedder: llama_batch_ext_add_token failed");
-                    llama_pos pos = P + j;
-                    llama_batch_ext_set_pos(batch_, bi, &pos);
-                    llama_batch_ext_set_output_embd(batch_, bi, j == tail_len - 1);
-                }
-                int32_t rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch_);
-                if (rc != 0) {
-                    throw std::runtime_error("LlamaEmbedder: query prefix-reuse decode failed with rc=" + std::to_string(rc));
-                }
-                const float * emb = llama_get_embeddings_seq(ctx_, 1);
-                if (!emb) throw std::runtime_error("LlamaEmbedder: null query embedding");
-                std::memcpy(out.data(), emb, static_cast<size_t>(full_dim_) * sizeof(float));
-                l2_normalize_inplace(out.data(), full_dim_);
-                llama_memory_seq_rm(mem, 1, -1, -1);
-                return out;
-            }
-        }
-    }
-#endif
 
     std::vector<std::vector<int32_t>> seqs;
     seqs.reserve(texts.size());
@@ -732,34 +601,21 @@ std::vector<float> LlamaEmbedder::embed_full(
         }
     }
 
-    const int32_t max_seqs = 16;
     const int32_t max_toks = static_cast<int32_t>(llama_n_ubatch(ctx_));
-    const int32_t ctx_lim = static_cast<int32_t>(llama_n_ctx(ctx_)) -
-        (q_prefix_warm_ ? static_cast<int32_t>(q_prefix_ids_.size()) + 16 : 0);
+    const int32_t ctx_lim = static_cast<int32_t>(llama_n_ctx(ctx_));
 
     size_t idx = 0;
     const llama_token pad_tok = (eos_id_ >= 0) ? eos_id_ : 0;
     while (idx < seqs.size()) {
         ScopedGpuChunk chunk_guard(gate, abort_check);
-        if (q_prefix_warm_) {
-            for (int32_t s = 1; s <= max_seqs; ++s) {
-                llama_memory_seq_rm(mem, s, -1, -1);
-            }
-        } else {
-            llama_memory_clear(mem, false);
-        }
+        llama_memory_clear(mem, false);
         llama_batch_ext_clear(batch_);
 
         int32_t cur_seqs = 0;
         int32_t cur_toks = 0;
         std::vector<size_t> batch_orig_idx;
-        const llama_seq_id base_sid = q_prefix_warm_ ? 1 : 0;
 
         if (seqs.size() == 1) {
-#ifdef __APPLE__
-            const int32_t real_len = static_cast<int32_t>(seqs[0].size());
-            const int32_t pad_len = real_len;
-#else
             // Single-query fast path: right-pad to small static bucket so CUDA Graphs reuse across queries
             static constexpr int32_t kEmbBuckets[] = {32, 64, 96, 128, 192, 256, 384, 512};
             const int32_t real_len = static_cast<int32_t>(seqs[0].size());
@@ -770,10 +626,9 @@ std::vector<float> LlamaEmbedder::embed_full(
                     break;
                 }
             }
-#endif
             for (int32_t p = 0; p < pad_len; ++p) {
                 llama_token tid = (p < real_len) ? seqs[0][static_cast<size_t>(p)] : pad_tok;
-                int32_t bi = llama_batch_ext_add_token(batch_, base_sid, tid);
+                int32_t bi = llama_batch_ext_add_token(batch_, /*seq_id=*/0, tid);
                 if (bi < 0) throw std::runtime_error("LlamaEmbedder: llama_batch_ext_add_token failed");
                 llama_pos pos = p;
                 llama_batch_ext_set_pos(batch_, bi, &pos);
@@ -784,12 +639,11 @@ std::vector<float> LlamaEmbedder::embed_full(
             cur_seqs = 1;
             idx = 1;
         } else {
-            while (idx < seqs.size() && cur_seqs < max_seqs) {
+            while (idx < seqs.size() && cur_seqs < kEmbedMaxSeqs) {
                 int32_t len = static_cast<int32_t>(seqs[idx].size());
                 if (cur_seqs > 0 && (cur_toks + len > max_toks || cur_toks + len > ctx_lim)) break;
-                llama_seq_id sid = base_sid + cur_seqs;
                 for (int32_t p = 0; p < len; ++p) {
-                    int32_t bi = llama_batch_ext_add_token(batch_, sid, seqs[idx][static_cast<size_t>(p)]);
+                    int32_t bi = llama_batch_ext_add_token(batch_, cur_seqs, seqs[idx][static_cast<size_t>(p)]);
                     if (bi < 0) throw std::runtime_error("LlamaEmbedder: llama_batch_ext_add_token failed");
                     llama_pos pos = p;
                     llama_batch_ext_set_pos(batch_, bi, &pos);
@@ -807,7 +661,7 @@ std::vector<float> LlamaEmbedder::embed_full(
             throw std::runtime_error("LlamaEmbedder: llama_process failed with rc=" + std::to_string(rc));
         }
         for (int32_t s = 0; s < cur_seqs; ++s) {
-            const float * emb = llama_get_embeddings_seq(ctx_, base_sid + s);
+            const float * emb = llama_get_embeddings_seq(ctx_, s);
             if (!emb) throw std::runtime_error("LlamaEmbedder: null sequence embedding");
             float * dst = out.data() + batch_orig_idx[static_cast<size_t>(s)] * static_cast<size_t>(full_dim_);
             std::memcpy(dst, emb, static_cast<size_t>(full_dim_) * sizeof(float));

@@ -4,7 +4,6 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -13,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "build" / "linux" / "libmemkernel.so"
 
 reads_elf = pytest.mark.skipif(
-    not sys.platform.startswith("linux") or shutil.which("nm") is None, reason="reads ELF symbols with nm")
+    shutil.which("nm") is None, reason="needs nm")
 
 
 def declared() -> set[str]:

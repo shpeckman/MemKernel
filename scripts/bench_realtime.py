@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MemKernel Real-Time Voice & Store Latency Benchmark (Windows & Linux).
+"""MemKernel Real-Time Voice & Store Latency Benchmark.
 
 Measures with real llama.cpp Qwen3-Embedding-0.6B + Qwen3-Reranker-0.6B (chunk_size=8):
   1. recall() prefetch CACHE HIT latency (p50 / p95 / max)
@@ -9,8 +9,8 @@ Measures with real llama.cpp Qwen3-Embedding-0.6B + Qwen3-Reranker-0.6B (chunk_s
   5. GPU priority (-1 / 0 / +1) & CPU thread affinity sanity verification
 
 Usage:
-  python scripts/bench_realtime.py --precision q8_0 --device gpu --out runs/bench_realtime_win_q8.json
-  python scripts/bench_realtime.py --precision bf16 --device gpu --out runs/bench_realtime_win_bf16.json
+  python scripts/bench_realtime.py --precision q8_0 --device gpu --out runs/bench_realtime_q8.json
+  python scripts/bench_realtime.py --precision bf16 --device gpu --out runs/bench_realtime_bf16.json
 """
 from __future__ import annotations
 
@@ -60,13 +60,6 @@ def summarize(vals: list[float]) -> dict[str, Any]:
 
 
 def detect_cpu_name() -> str:
-    if sys.platform == "win32":
-        try:
-            import winreg
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
-                return str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip()
-        except Exception:
-            pass
     try:
         for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
             if line.lower().startswith("model name"):
