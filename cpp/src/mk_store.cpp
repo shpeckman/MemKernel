@@ -2037,6 +2037,12 @@ uint32_t Store::now_unlocked() {
 }
 
 uint32_t Store::next_ts_unlocked() {
+    // Files of v1.4.0 can hold a tick below those of the facts of the same day.
+    for (const auto & it : items_) {
+        if (it.status == static_cast<uint8_t>(ItemStatus::ACTIVE) && day_of_unlocked(it.created) == cur_day_) {
+            tick_ = std::max(tick_, ts_tick(it.created));
+        }
+    }
     tick_ = std::min(tick_ + 1u, kTickMask);
     mutation_seq_.fetch_add(1, std::memory_order_release);
     return now_unlocked();

@@ -104,14 +104,9 @@ def test_facts_of_one_day_keep_their_order():
     assert st.cur_day == 2
 
 
-@pytest.mark.parametrize("swap", [False, True])
-@pytest.mark.parametrize("check", [False, True])
-def test_sleep_keeps_the_newer_of_two_facts_of_one_day(swap: bool, check: bool):
-    st = _store(64)
-    ids = []
-    for text in ("The deploy port is 8080.", "The deploy port is 9090."):
-        st.advance_day(1)
-        ids.append(st.write_item(text, entities=["deploy"]))
+def _sleep_replaces_the_port(st: MemKernelStore, swap: bool, check: bool) -> None:
+    """Lets sleep replace the older port fact by the newer one, which has to be the one that stays."""
+    ids = sorted((i["item_id"] for i in st.active_items() if "port" in i["text"]), key=lambda i: "9090" in st.read_item_text(i))
     targets = ids[::-1] if swap else ids
 
     def handler(msgs, kw):
@@ -120,8 +115,47 @@ def test_sleep_keeps_the_newer_of_two_facts_of_one_day(swap: bool, check: bool):
                              "entities": ["deploy"], "fact": "The deploy port is 9090."}]}
         return {"verdicts": [{"new": 0, "old": i, "relation": "replaces", "remaining": ""} for i in ids]}
 
-    NightlyConsolidator(MockLLMBackend(handler=handler), OpsConfig(update_style_focus=False, conflict_check_enabled=check)).sleep(st, day=1)
-    assert [i["text"] for i in st.active_items(include_history=False)] == ["The deploy port is 9090."]
+    ops = OpsConfig(update_style_focus=False, conflict_check_enabled=check)
+    NightlyConsolidator(MockLLMBackend(handler=handler), ops).sleep(st, day=st.cur_day)
+    ports = [i["text"] for i in st.active_items(include_history=False) if "port" in i["text"]]
+    assert ports == ["The deploy port is 9090."]
+
+
+def _change_meta(src: Path, dst: Path, **changes) -> None:
+    """Copies a store file with other values in its metadata. None removes a value."""
+    with np.load(src) as d:
+        arrays = {k: d[k] for k in d.files}
+    meta = {**json.loads(bytes(arrays["meta_json"])), **changes}
+    meta = {k: v for k, v in meta.items() if v is not None}
+    arrays["meta_json"] = np.frombuffer(json.dumps(meta).encode(), np.uint8)
+    np.savez_compressed(dst, **arrays)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("check", [False, True])
+def test_sleep_keeps_the_newer_of_two_facts_of_one_day(swap: bool, check: bool):
+    st = _store(64)
+    for text in ("The deploy port is 8080.", "The deploy port is 9090."):
+        st.advance_day(1)
+        st.write_item(text, entities=["deploy"])
+    _sleep_replaces_the_port(st, swap, check)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("check", [False, True])
+def test_a_new_fact_is_newer_than_the_loaded_facts_of_its_day(swap: bool, check: bool, tmp_path: Path):
+    st = _store(64)
+    for text in ("User has a cat.", "User lives in Rome.", "The deploy port is 8080."):
+        st.write_item(text, entities=["deploy"])
+    st.save(tmp_path / "s.npz")
+    _change_meta(tmp_path / "s.npz", tmp_path / "v14.npz", tick=0)  # v1.4.0 reset the tick within a day
+    back = MemKernelStore.from_file(tmp_path / "v14.npz", CharTokenizer(), HashEmbedder(), None, use_reranker=False)
+    assert back.tick == 0 and np.array_equal(back.items, st.items)
+    back.advance_day(back.cur_day)
+    new = back.write_item("The deploy port is 9090.", entities=["deploy"])
+    created = {i["item_id"]: _created(back, i["item_id"]) for i in back.active_items()}
+    assert all(created[new] > ts for iid, ts in created.items() if iid != new)
+    _sleep_replaces_the_port(back, swap, check)
 
 
 def test_calendar_days_keep_their_dates(tmp_path: Path):
@@ -167,13 +201,7 @@ def test_v14_file_with_large_days_loads_unchanged(tmp_path: Path):
     st.advance_day(100)
     old = st.write_item("User lives in Ghent.")
     st.save(tmp_path / "s.npz")
-    with np.load(tmp_path / "s.npz") as d:
-        arrays = {k: d[k] for k in d.files}
-    meta = json.loads(bytes(arrays["meta_json"]))
-    del meta["first_day"]  # as v1.4.0 wrote it, on a later day
-    meta["cur_day"] = 5000
-    arrays["meta_json"] = np.frombuffer(json.dumps(meta).encode(), np.uint8)
-    np.savez_compressed(tmp_path / "v14.npz", **arrays)
+    _change_meta(tmp_path / "s.npz", tmp_path / "v14.npz", first_day=None, cur_day=5000)  # as v1.4.0 wrote it, on a later day
     back = MemKernelStore.from_file(tmp_path / "v14.npz", CharTokenizer(), HashEmbedder(), None)
     assert np.array_equal(back.items, st.items) and back.active_items()[old]["day"] == 100
     new = back.write_item("User lives in Bruges.")
