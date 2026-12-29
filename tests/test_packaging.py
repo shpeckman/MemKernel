@@ -58,6 +58,26 @@ def test_wheel_without_the_compiled_module_is_refused(source):
     assert list(source.parent.glob("*.whl")) == []
 
 
+@pytest.mark.parametrize("built_before", [True, False])
+def test_editable_install_uses_the_module_in_the_source_tree(source, built_before):
+    native = source / "memkernel" / NATIVE
+    if built_before:
+        native.write_bytes(b"compiled for this Python")
+    done = build(source, "editable")
+    assert done.returncode == 0, done.stderr
+    native.write_bytes(b"compiled again after the install")
+    site = source.parent / "site"
+    with zipfile.ZipFile(source.parent / done.stdout.splitlines()[-1]) as zf:
+        assert not [n for n in zf.namelist() if n.endswith((".so", ".pyd"))]
+        zf.extractall(site)
+    code = ("import sys, site, importlib.util; site.addsitedir(sys.argv[1]); "
+            "print(*importlib.util.find_spec('memkernel').submodule_search_locations)")
+    env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "PYTHONPATH")}
+    found = subprocess.run([sys.executable, "-c", code, site], cwd=source.parent, env=env, capture_output=True, text=True)
+    assert found.returncode == 0, found.stderr
+    assert (Path(found.stdout.strip()) / NATIVE).read_bytes() == b"compiled again after the install"
+
+
 def test_sdist_can_be_built_and_tested(source):
     (source / "memkernel" / NATIVE).write_bytes(b"compiled for this Python")
     done = build(source, "sdist")
