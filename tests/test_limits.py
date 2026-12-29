@@ -49,8 +49,10 @@ def test_a_read_without_a_budget_uses_the_configured_one(kilns: MemKernelStore):
     assert limit // 2 < sum(read_tokens(kilns)) <= limit < sum(read_tokens(kilns, token_budget=100_000))
 
 
-def test_the_best_hit_is_returned_even_when_it_is_over_the_budget(kilns: MemKernelStore):
-    assert len(read_tokens(kilns, token_budget=1)) == 1
+def test_the_best_hit_is_cut_when_it_is_over_the_budget(kilns: MemKernelStore):
+    [hit] = kilns.read(QUESTION, token_budget=20)
+    assert hit.text.endswith(" [...]") and len(hit.text) == hit.n_tokens <= 20
+    assert read_tokens(kilns, token_budget=1) == []  # no room for a cut text either
 
 
 # ------------------------------------------------------------------ Auto-sleep
