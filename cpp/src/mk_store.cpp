@@ -911,10 +911,7 @@ void Store::commit_tx() {
         count_events("tx_commits", 1);
         tx_stack_.pop_back();
         tx_staged_bytes_ = 0;
-        if (tx_stack_.empty()) {
-            tx_owner_.store(std::thread::id{}, std::memory_order_release);
-            tx_lock_.unlock();
-        }
+        if (tx_stack_.empty()) end_tx_unlocked();
     } catch (...) {
         rollback_tx();
         throw;
@@ -927,10 +924,14 @@ void Store::rollback_tx() {
     tx_stack_.pop_back();
     tx_staged_bytes_ = 0;
     count_events("tx_rollbacks", 1);
-    if (tx_stack_.empty()) {
-        tx_owner_.store(std::thread::id{}, std::memory_order_release);
-        tx_lock_.unlock();
-    }
+    if (tx_stack_.empty()) end_tx_unlocked();
+}
+
+void Store::end_tx_unlocked() {
+    // Empties the member while the mutex is still held: unlock() would write to it after the release, when it already
+    // belongs to the next transaction.
+    const std::unique_lock<std::shared_mutex> released = std::move(tx_lock_);
+    tx_owner_.store(std::thread::id{}, std::memory_order_release);
 }
 
 // ================================================================ 8 physical invariants

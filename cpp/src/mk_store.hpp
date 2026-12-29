@@ -597,6 +597,7 @@ private:
     bool is_tx_owner() const {
         return tx_owner_.load(std::memory_order_acquire) == std::this_thread::get_id();
     }
+    void end_tx_unlocked();  // gives the store back to other threads
 
     using EvictionKey = std::tuple<int32_t, double, uint32_t>;
     class Planner;
