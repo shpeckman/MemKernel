@@ -15,8 +15,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = f"_native{sysconfig.get_config_var('EXT_SUFFIX')}"
-WINDOWS_SUFFIX = ".cp312-win_amd64.pyd"
-WINDOWS_DLLS = ["ggml-base.dll", "ggml-cpu.dll", "ggml.dll", "llama.dll"]
 
 
 # ================================================================== pip and setup.py
@@ -26,7 +24,7 @@ def source(tmp_path):
     pytest.importorskip("setuptools", minversion="77.0")
     names = ["benchmarks", "configs", "cpp", "docs", "examples", "include", "memkernel", "scripts", "tests",
              "pyproject.toml", "setup.py", "MANIFEST.in", "README.md", "README.zh-CN.md", "CHANGELOG.md", "LICENSE"]
-    skip = shutil.ignore_patterns("__pycache__", "*.so", "*.pyd", "*.dll", "*.dylib", "build", "*.egg-info")
+    skip = shutil.ignore_patterns("__pycache__", "*.so", "build", "*.egg-info")
     for name in filter(lambda n: (ROOT / n).exists(), names):
         if (ROOT / name).is_dir():
             shutil.copytree(ROOT / name, tmp_path / "src" / name, ignore=skip)
@@ -35,15 +33,10 @@ def source(tmp_path):
     return tmp_path / "src"
 
 
-def add_binaries(source: Path, *names: str) -> None:
-    for name in names:
-        (source / "memkernel" / name).write_bytes(b"compiled for this Python")
-
-
-def build(source: Path, kind: str, **variables: str) -> subprocess.CompletedProcess:
+def build(source: Path, kind: str) -> subprocess.CompletedProcess:
     """Runs one hook of the build backend, as pip does. The file name is the last line of the output."""
     code = f"import sys; from setuptools import build_meta as b; print(b.build_{kind}(sys.argv[1]))"
-    env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"} | variables
+    env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
     return subprocess.run([sys.executable, "-c", code, source.parent], cwd=source, env=env, capture_output=True, text=True)
 
 
@@ -53,7 +46,7 @@ def run_without_site(code: str, *args, **kw) -> subprocess.CompletedProcess:
 
 
 def test_wheel_holds_the_compiled_module(source):
-    add_binaries(source, NATIVE, *(WINDOWS_DLLS if NATIVE.endswith(".pyd") else []))
+    (source / "memkernel" / NATIVE).write_bytes(b"compiled for this Python")
     done = build(source, "wheel")
     assert done.returncode == 0, done.stderr
     wheel = source.parent / done.stdout.splitlines()[-1]
@@ -70,24 +63,6 @@ def test_wheel_without_the_compiled_module_is_refused(source):
     assert list(source.parent.glob("*.whl")) == []
 
 
-def test_windows_wheel_holds_the_libraries_of_the_module(source):
-    add_binaries(source, f"_native{WINDOWS_SUFFIX}", *WINDOWS_DLLS)
-    done = build(source, "wheel", SETUPTOOLS_EXT_SUFFIX=WINDOWS_SUFFIX)
-    assert done.returncode == 0, done.stderr
-    with zipfile.ZipFile(source.parent / done.stdout.splitlines()[-1]) as zf:
-        binaries = {n for n in zf.namelist() if n.endswith((".pyd", ".dll"))}
-    assert binaries == {f"memkernel/{n}" for n in (f"_native{WINDOWS_SUFFIX}", *WINDOWS_DLLS)}
-
-
-@pytest.mark.parametrize("missing", [["llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll"], ["ggml-cpu.dll"]])
-def test_windows_wheel_without_the_libraries_is_refused(source, missing):
-    add_binaries(source, f"_native{WINDOWS_SUFFIX}", *(set(WINDOWS_DLLS) - set(missing)))
-    done = build(source, "wheel", SETUPTOOLS_EXT_SUFFIX=WINDOWS_SUFFIX)
-    assert done.returncode != 0
-    assert f"error: {', '.join(missing)} not found" in done.stderr and "pip install -e ." in done.stderr
-    assert list(source.parent.glob("*.whl")) == []
-
-
 @pytest.mark.parametrize("built_before", [True, False])
 def test_editable_install_uses_the_module_in_the_source_tree(source, built_before):
     native = source / "memkernel" / NATIVE
@@ -98,7 +73,7 @@ def test_editable_install_uses_the_module_in_the_source_tree(source, built_befor
     native.write_bytes(b"compiled again after the install")
     site = source.parent / "site"
     with zipfile.ZipFile(source.parent / done.stdout.splitlines()[-1]) as zf:
-        assert not [n for n in zf.namelist() if n.endswith((".so", ".pyd"))]
+        assert not [n for n in zf.namelist() if n.endswith(".so")]
         zf.extractall(site)
     code = ("import sys, site, importlib.util; site.addsitedir(sys.argv[1]); "
             "print(*importlib.util.find_spec('memkernel').submodule_search_locations)")
@@ -117,7 +92,7 @@ def test_sdist_can_be_built_and_tested(source):
     for path in ("cpp/CMakeLists.txt", "cpp/src/mk_store.cpp", "cpp/third_party/miniz/miniz.c", "cpp/tests/test_capi.c",
                  "include/memkernel.h", "setup.py", "tests/test_store.py", "benchmarks", "configs", "examples"):
         assert path in names, path
-    assert not [n for n in names if n.endswith((".so", ".pyd", ".dll", ".pyc"))]
+    assert not [n for n in names if n.endswith((".so", ".pyc"))]
 
 
 def test_import_without_the_compiled_module_says_what_is_missing(source):
@@ -139,10 +114,6 @@ def release():
     return module
 
 
-on_linux = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads ELF files")
-
-
-@on_linux
 def test_openmp_runtime_is_shipped_and_not_expected_on_the_system(release, tmp_path, monkeypatch):
     monkeypatch.setattr(release, "needed", lambda binary: {"a.so": ["libgomp.so.1", "libc.so.6"]}.get(binary.name, []))
     monkeypatch.setattr(release, "loaded_from", lambda binary, name: Path("/system") / name)
@@ -157,20 +128,17 @@ def test_openmp_runtime_is_shipped_and_not_expected_on_the_system(release, tmp_p
     release.check_linkage(tmp_path, cuda=False)
 
 
-@on_linux
 def test_wheel_tag_names_the_newest_glibc_that_a_binary_needs(release, tmp_path, monkeypatch):
     symbols = {
         "a.so": "  0x0010:   Name: GLIBC_2.9  Flags: none\n  0x0020:   Name: GLIBC_2.38  Flags: none\n  Name: GLIBCXX_3.4.30",
         "b.so.1": "  0x0010:   Name: GLIBC_2.4  Flags: none\n",
     }
     monkeypatch.setattr(release, "run", lambda *cmd, **kw: symbols[Path(cmd[-1]).name])
-    monkeypatch.setattr(release.platform, "machine", lambda: "x86_64")
     for name in symbols:
         (tmp_path / name).touch()
     assert release.platform_tag(tmp_path) == "manylinux_2_38_x86_64"
 
 
-@on_linux
 def test_openmp_runtime_is_shipped_with_its_licence(release, tmp_path):
     texts = ["libgomp/COPYING.RUNTIME", "libgomp/COPYING3", "libgomp/NOTICE"]
     metadata = tmp_path / "METADATA"

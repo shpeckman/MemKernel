@@ -1,4 +1,4 @@
-"""Cross-platform inference benchmark for MemKernel (Windows & Linux, GPU CUDA + CPU AVX2).
+"""Inference benchmark for MemKernel (GPU CUDA + CPU AVX2).
 
 Measures under clean, documented conditions (zero other GPU load):
 1. GPU BF16 & Q8_0 (if CUDA available):
@@ -32,13 +32,6 @@ from memkernel.embed import resolve_gguf_path
 
 
 def _cpu_model() -> str:
-    if sys.platform == "win32":
-        try:
-            import winreg
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
-                return str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip()
-        except Exception:
-            pass
     try:
         for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
             if line.lower().startswith("model name"):

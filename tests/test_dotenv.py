@@ -228,7 +228,7 @@ def test_chat_in_a_downloaded_folder_sends_nothing_to_its_address(tmp_path: Path
     assert r.returncode != 0 and "MEMKERNEL_BASE_URL" in r.stderr and "FAKE-USER-KEY" not in r.stderr + r.stdout
 
 
-@pytest.mark.skipif(os.name == "nt" or shutil.which("git") is None, reason="needs git and a shell script")
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 def test_a_downloaded_folder_cannot_run_commands_through_git(tmp_path: Path):
     """The docs are listed with git at the start and before each question, also after the first request to the LLM."""
     (tmp_path / "docs").mkdir()

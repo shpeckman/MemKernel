@@ -9,4 +9,4 @@ graft include
 graft scripts
 graft tests
 prune cpp/build
-global-exclude __pycache__/* *.py[cod] *.so *.dll *.dylib *.lib *.exp *.pdb *.obj *.npz *.tmp
+global-exclude __pycache__/* *.py[cod] *.so *.o *.npz *.tmp

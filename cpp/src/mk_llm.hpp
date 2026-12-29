@@ -21,8 +21,7 @@ class BillingViolationError : public std::runtime_error { using std::runtime_err
 class LLMRequestError : public std::runtime_error { using std::runtime_error::runtime_error; };
 class RequestCancelledError : public LLMRequestError { using LLMRequestError::LLMRequestError; };
 
-// Stops requests from another thread: cancel() ends their waits at once and a running transfer within about a second
-// (on Windows when the next part of the reply arrives or the time limit passes).
+// Stops requests from another thread: cancel() ends their waits at once and a running transfer within about a second.
 class CancelToken {
 public:
     // `poll`, when given, is asked on the requesting thread at least about once per second. True cancels like cancel(),

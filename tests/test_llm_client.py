@@ -559,8 +559,8 @@ REPLACED = {
 def build_driver(tmp_path_factory):
     """Compiles a driver of cpp/tests with the client; the constants in REPLACED get values that fit a test."""
     cc, cxx, llama = shutil.which("cc"), shutil.which("c++"), llama_cpp_dir()
-    if os.name == "nt" or not cc or not cxx or llama is None:
-        pytest.skip("needs a Unix C++ compiler and the llama.cpp sources")
+    if not cc or not cxx or llama is None:
+        pytest.skip("needs a C++ compiler and the llama.cpp sources")
     out = tmp_path_factory.mktemp("driver")
     env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
     header = (ROOT / "cpp/src/mk_llm.hpp").read_text(encoding="utf-8")
@@ -583,7 +583,7 @@ def build_driver(tmp_path_factory):
 
     def build(name: str):
         compile_([cxx, "-std=c++17", ROOT / f"cpp/tests/{name}.cpp", *sorted(out.glob("*.o")), *include,
-                  "-o", name, "-pthread", *([] if sys.platform == "darwin" else ["-ldl"])])
+                  "-o", name, "-pthread", "-ldl"])
 
         def run(*args) -> list[dict]:
             command = [str(out / name), *map(str, args)]
@@ -698,7 +698,6 @@ def busy(h: Handler, n: int):
     h.send({}, 429, Retry_After="20")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="sends itself a POSIX signal")
 @pytest.mark.parametrize("method", ["chat", "chat_stream", "chat_json", "get_usage"])
 @pytest.mark.parametrize("retry_after", [None, "20"])
 def test_ctrl_c_ends_a_request(serve, method: str, retry_after: str | None):

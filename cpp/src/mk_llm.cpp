@@ -1,18 +1,7 @@
 #include "mk_llm.hpp"
 #include "mk_text.hpp"
 
-#ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <windows.h>
-#  include <winhttp.h>
-#else
-#  include <dlfcn.h>
-#endif
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <atomic>
@@ -37,93 +26,6 @@ namespace {
 constexpr const char * kTimeoutError = "Timeout was reached";  // the words of libcurl
 constexpr const char * kSessionHeader = "x-opencode-session";
 
-#ifdef _WIN32
-// ================================================================ Native Windows WinHTTP transport
-std::wstring utf8_to_wide(const std::string & s) {
-    if (s.empty()) return L"";
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return L"";
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
-
-std::string wide_to_utf8(const std::wstring & ws) {
-    if (ws.empty()) return "";
-    int n = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return "";
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), n, nullptr, nullptr);
-    return out;
-}
-
-std::string win32_error_str(DWORD err) {
-    if (err == ERROR_WINHTTP_TIMEOUT) return kTimeoutError;
-    return "WinHTTP error " + std::to_string(static_cast<unsigned long>(err));
-}
-
-struct WinHttpHandle {
-    HINTERNET h = nullptr;
-    WinHttpHandle() = default;
-    explicit WinHttpHandle(HINTERNET handle) : h(handle) {}
-    ~WinHttpHandle() {
-        if (h) WinHttpCloseHandle(h);
-    }
-    WinHttpHandle(const WinHttpHandle &) = delete;
-    WinHttpHandle & operator=(const WinHttpHandle &) = delete;
-    HINTERNET get() const { return h; }
-    explicit operator bool() const { return h != nullptr; }
-};
-
-struct ParsedWinUrl {
-    bool is_https = false;
-    std::wstring host;
-    INTERNET_PORT port = INTERNET_DEFAULT_HTTP_PORT;
-    std::wstring path_and_query;
-};
-
-ParsedWinUrl parse_winhttp_url(const std::string & url) {
-    std::wstring url_w = utf8_to_wide(url);
-    std::vector<wchar_t> host_buf(url_w.size() + 2, L'\0');
-    std::vector<wchar_t> path_buf(url_w.size() + 2, L'\0');
-    std::vector<wchar_t> extra_buf(url_w.size() + 2, L'\0');
-
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof(uc);
-    uc.lpszHostName = host_buf.data();
-    uc.dwHostNameLength = static_cast<DWORD>(host_buf.size());
-    uc.lpszUrlPath = path_buf.data();
-    uc.dwUrlPathLength = static_cast<DWORD>(path_buf.size());
-    uc.lpszExtraInfo = extra_buf.data();
-    uc.dwExtraInfoLength = static_cast<DWORD>(extra_buf.size());
-
-    if (!WinHttpCrackUrl(url_w.c_str(), static_cast<DWORD>(url_w.size()), 0, &uc)) {
-        throw LLMRequestError("invalid URL for WinHTTP: " + url + " (" + win32_error_str(GetLastError()) + ")");
-    }
-    ParsedWinUrl out;
-    out.is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
-    out.host.assign(uc.lpszHostName, uc.dwHostNameLength);
-    out.port = uc.nPort;
-    out.path_and_query.assign(uc.lpszUrlPath, uc.dwUrlPathLength);
-    if (uc.dwExtraInfoLength > 0) {
-        out.path_and_query.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
-    }
-    if (out.path_and_query.empty()) out.path_and_query = L"/";
-    return out;
-}
-
-std::wstring build_winhttp_headers(const std::vector<std::string> & hdr_lines) {
-    std::wstring out;
-    for (const auto & h : hdr_lines) {
-        std::string low = h.substr(0, std::min<size_t>(11, h.size()));
-        for (char & c : low) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-        if (low == "user-agent:") continue;
-        out += utf8_to_wide(h);
-        out += L"\r\n";
-    }
-    return out;
-}
-#else
 // ================================================================ Dynamic libcurl loader
 // Standard frozen ABI values from <curl/curl.h>
 constexpr int kCurlGlobalDefault         = 3;
@@ -170,12 +72,7 @@ struct CurlApi {
 private:
     static CurlApi load() {
         CurlApi a;
-#ifdef __APPLE__
-        // The system copy lives in the dyld shared cache: dlopen finds it although no file exists on disk.
-        static const char * const kLibs[] = {"/usr/lib/libcurl.4.dylib", "libcurl.4.dylib", "libcurl.dylib"};
-#else
         static const char * const kLibs[] = {"libcurl.so.4", "libcurl.so", "libcurl-gnutls.so.4"};
-#endif
         for (const char * name : kLibs) {
             a.handle = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
             if (a.handle) break;
@@ -201,7 +98,6 @@ private:
         return a;
     }
 };
-#endif
 
 double monotonic_sec() {
     using clk = std::chrono::steady_clock;
@@ -211,26 +107,10 @@ double monotonic_sec() {
 std::string now_str() {
     std::time_t t = std::time(nullptr);
     std::tm tm_buf{};
-#ifdef _WIN32
-    localtime_s(&tm_buf, &t);
-#else
     localtime_r(&t, &tm_buf);
-#endif
     char buf[32];
     std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_buf);
     return std::string(buf);
-}
-
-void atomic_replace_file(const std::filesystem::path & tmp, const std::filesystem::path & dst) {
-#ifdef _WIN32
-    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        std::error_code ec;
-        std::filesystem::remove(dst, ec);
-        std::filesystem::rename(tmp, dst);
-    }
-#else
-    std::filesystem::rename(tmp, dst);
-#endif
 }
 
 double py_round(double x, int nd) {
@@ -611,75 +491,6 @@ int timeout_ms(const HttpRequest & req) {
 
 constexpr int kMaxConnectMs = 15000;
 
-#ifdef _WIN32
-HttpResult http_send(const HttpRequest & req, CancelToken & token, ReplyReader & reader) {
-    HttpResult out;
-    const auto failed = [&out]() {
-        out.error = win32_error_str(GetLastError());
-        return out;
-    };
-    const ParsedWinUrl parsed = parse_winhttp_url(req.url);
-    const std::wstring agent = utf8_to_wide(req.user_agent.empty() ? "memkernel/1.0" : req.user_agent);
-    const std::wstring headers = build_winhttp_headers(req.headers);
-    const int limit_ms = timeout_ms(req);
-    const int connect_ms = std::min(kMaxConnectMs, limit_ms);
-
-    WinHttpHandle session(WinHttpOpen(
-        agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    if (!session) {
-        session.h = WinHttpOpen(
-            agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    }
-    if (!session) return failed();
-    WinHttpSetTimeouts(session.get(), connect_ms, connect_ms, limit_ms, limit_ms);
-    WinHttpHandle connection(WinHttpConnect(session.get(), parsed.host.c_str(), parsed.port, 0));
-    if (!connection) return failed();
-    WinHttpHandle request(WinHttpOpenRequest(
-        connection.get(), req.body ? L"POST" : L"GET", parsed.path_and_query.c_str(), nullptr,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, parsed.is_https ? WINHTTP_FLAG_SECURE : 0));
-    if (!request) return failed();
-    if (!headers.empty()) {
-        WinHttpAddRequestHeaders(
-            request.get(), headers.c_str(), static_cast<DWORD>(headers.size()),
-            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-    }
-    const bool has_body = req.body && !req.body->empty();
-    LPVOID send_ptr = has_body ? const_cast<char *>(req.body->data()) : WINHTTP_NO_REQUEST_DATA;
-    const DWORD send_len = has_body ? static_cast<DWORD>(req.body->size()) : 0;
-    if (!WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, send_ptr, send_len, send_len, 0) ||
-        !WinHttpReceiveResponse(request.get(), nullptr)) {
-        return failed();
-    }
-
-    DWORD status = 0;
-    DWORD status_size = sizeof(status);
-    WinHttpQueryHeaders(
-        request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX);
-    out.status = static_cast<long>(status);
-    wchar_t wait[64]{};
-    DWORD wait_size = sizeof(wait) - sizeof(wchar_t);  // the last character stays the end mark
-    if (WinHttpQueryHeaders(
-            request.get(), WINHTTP_QUERY_RETRY_AFTER, WINHTTP_HEADER_NAME_BY_INDEX, wait, &wait_size,
-            WINHTTP_NO_HEADER_INDEX)) {
-        out.retry_after = trim(wide_to_utf8(wait));
-    }
-
-    char chunk[4096];
-    for (DWORD n = 0;;) {
-        if (const char * reason = reader.stop_reason(token, limit_ms / 1000.0)) {
-            out.error = reason;
-            return out;
-        }
-        if (!WinHttpReadData(request.get(), chunk, sizeof(chunk), &n)) return failed();
-        if (n == 0) return out;
-        if (!reader.feed(out.status, chunk, static_cast<size_t>(n))) {
-            out.error = "stopped";
-            return out;
-        }
-    }
-}
-#else
 struct CurlTransfer {
     const CurlApi & api;
     CURL * easy;
@@ -754,7 +565,6 @@ HttpResult http_send(const HttpRequest & req, CancelToken & token, ReplyReader &
     out.retry_after = std::move(transfer.retry_after);
     return out;
 }
-#endif
 
 // ================================================================ Reply cache
 // Reads a cached reply. A file that cannot be read counts as absent, and the next reply replaces it.
@@ -936,7 +746,7 @@ void LLMClient::write_cache(const std::string & file, const LLMResponse & resp) 
         ofs << resp.to_cache_json().dump(-1, ' ', false, json::error_handler_t::replace);
         ofs.close();
         if (!ofs) throw std::runtime_error("cannot write " + tmp.string());
-        atomic_replace_file(tmp, path);
+        fs::rename(tmp, path);
     } catch (const std::exception &) {
         // The reply is paid for and good: a full disk or a read-only folder must not lose it.
         std::error_code ec;

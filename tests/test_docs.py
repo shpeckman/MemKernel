@@ -173,7 +173,6 @@ def test_a_repository_with_only_ignored_docs_has_none(tmp_path, below):
     assert not docs.files and "write_cmd" not in docs.system_text()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs symlinks")
 def test_links_out_of_the_folder_are_ignored(folder, tmp_path):
     (tmp_path / "secret.md").write_text(CLIPBOARD, encoding="utf-8")
     (folder / "link.md").symlink_to(tmp_path / "secret.md")
@@ -236,7 +235,7 @@ def test_the_largest_index_is_tried_before_giving_up(folder, monkeypatch):
     assert _index(folder).summary()["index_kb"] == 400 and sizes == [228, 400]
 
 
-@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs file permissions")
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs file permissions")
 def test_a_file_that_becomes_readable_is_picked_up(folder):
     path = folder / "clipboard.md"
     path.chmod(0)

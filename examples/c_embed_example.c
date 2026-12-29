@@ -1,16 +1,11 @@
-/* Minimal pure-C11 example: embedding libmemkernel (memkernel.dll / libmemkernel.so).
+/* Minimal pure-C11 example: embedding libmemkernel.so.
  *
- * Build & run (Linux / WSL2):
+ * Build & run:
  *   gcc -std=c11 -Wall -Wextra -Werror \
  *       -Iinclude examples/c_embed_example.c \
  *       -Lbuild/linux -Wl,-rpath,'$ORIGIN/../build/linux:../llama.cpp/build-memkernel/bin' \
  *       -lmemkernel -lm -o build/linux/c_embed_example
  *   ./build/linux/c_embed_example
- *
- * Build & run (Windows MSVC x64 Native Tools):
- *   cl /std:c11 /W4 /WX /Iinclude examples/c_embed_example.c build/win/memkernel.lib /Fe:build/win/c_embed_example.exe
- *   set PATH=%CD%\build\win;%CD%\..\llama.cpp\build-memkernel-win\bin;%CUDA_PATH%\bin;%PATH%
- *   build\win\c_embed_example.exe
  *
  * Pass optional GGUF paths to use built-in llama.cpp GPU/CPU inference:
  *   c_embed_example data/models/qwen3-embedding-0.6b-q8_0.gguf data/models/qwen3-reranker-0.6b-q8_0.gguf
@@ -22,12 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  include <windows.h>
-#endif
 
 /* Fallback deterministic callbacks used when no GGUF paths are passed on argv. */
 static int demo_tokenize(void * ud, const char * text, int32_t * out_ids, size_t max_ids, size_t * out_n_ids) {
@@ -120,20 +109,7 @@ int main(int argc, char ** argv) {
     printf("[store] wrote item_id=%u (pressure=%.4f)\n", (unsigned)item_id, mk_store_pressure(store));
 
     char snap_path[512];
-#ifdef _WIN32
-    {
-        char tdir[MAX_PATH];
-        DWORD n = GetTempPathA((DWORD)sizeof(tdir), tdir);
-        if (n == 0 || n >= (DWORD)sizeof(tdir)) {
-            fprintf(stderr, "GetTempPathA failed\n");
-            mk_store_destroy(store);
-            return 1;
-        }
-        snprintf(snap_path, sizeof(snap_path), "%smemkernel_c_embed_example.npz", tdir);
-    }
-#else
     snprintf(snap_path, sizeof(snap_path), "/tmp/memkernel_c_embed_example.npz");
-#endif
     if (mk_store_save(store, snap_path) != MK_OK) {
         fprintf(stderr, "mk_store_save failed: %s\n", mk_last_error());
         mk_store_destroy(store);

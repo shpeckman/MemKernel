@@ -89,7 +89,7 @@ const llm = createServer((req, res) => {
 const running = new Set()
 
 function start(command, argv, options) {
-  const child = spawn(command, argv, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, ...options })
+  const child = spawn(command, argv, { stdio: ['ignore', 'pipe', 'pipe'], ...options })
   running.add(child)
   child.out = ''
   child.err = ''
@@ -160,7 +160,6 @@ async function startService() {
   throw new Error(`memkernel serve did not start\n${child.err}`)
 }
 
-/** Hard stop on Windows, so everything was flushed before. SIGTERM elsewhere. */
 async function stopService(child) {
   child.kill()
   await child.done

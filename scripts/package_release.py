@@ -1,9 +1,9 @@
 """Build, check and checksum MemKernel release assets (stdlib only, needs Python 3.11+).
 
-Run it on the platform that built the binaries, with the Python the wheel is for (3.12):
+Run it on the machine that built the binaries, with the Python the wheel is for (3.12):
 
     python scripts/package_release.py wheel                                 # memkernel-<ver>-cp312-cp312-<platform>.whl
-    python scripts/package_release.py sdk --variant cpu                     # memkernel-<ver>-<os>-<arch>-cpu.zip / .tar.gz
+    python scripts/package_release.py sdk --variant cpu                     # memkernel-<ver>-linux-x86_64-cpu.tar.gz
     python scripts/package_release.py sdk --variant cuda13-sm86_120-py312   # CUDA archive
     python scripts/package_release.py source                                # memkernel-<ver>.tar.gz
     python scripts/package_release.py check dist/*                          # linkage + install / compile / run
@@ -12,8 +12,7 @@ Run it on the platform that built the binaries, with the Python the wheel is for
 Text files and Python sources always come from the committed HEAD, so nothing untracked (.env, data/,
 runs/) can end up in an asset. Only the compiled binaries are read from the build directories.
 
-External tools: git; pip (wheel only); dumpbin on Windows, readelf/strip/patchelf/ldd on Linux,
-otool/strip/install_name_tool/codesign on macOS. `check` on an SDK archive also needs a C compiler.
+External tools: git; pip (wheel only); readelf, strip, patchelf and ldd. `check` on an SDK archive also needs a C compiler.
 """
 from __future__ import annotations
 
@@ -23,7 +22,6 @@ import glob
 import hashlib
 import io
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -37,26 +35,18 @@ from collections.abc import Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-WIN, MAC = sys.platform == "win32", sys.platform == "darwin"
-PLATFORM = "win-x64" if WIN else "macos-arm64" if MAC else f"linux-{platform.machine()}"  # x86_64 or aarch64
-SELF = "@loader_path" if MAC else "$ORIGIN"
+PLATFORM = "linux-x86_64"
+SELF = "$ORIGIN"
 EXT_SUFFIX = sysconfig.get_config_var("EXT_SUFFIX")
 SDK_FILES = ["CHANGELOG.md", "LICENSE", "README.md", "configs", "examples", "include"]
 
 # Libraries an asset may expect on the user's machine. Everything else has to be inside the asset.
-SYSTEM_LIBS = re.compile(
-    r"(kernel32|advapi32|winhttp|ws2_32|python3\d+|msvcp140(_\w+)?|vcruntime140(_1)?|vcomp140|api-ms-win-[\w-]+)\.dll"
-    if WIN else
-    r"/usr/lib/.+|/System/Library/.+"
-    if MAC else
-    r"(ld-linux-(x86-64|aarch64)|libc|libm|libdl|librt|libpthread|libstdc\+\+|libgcc_s)\.so\.\d+",
-    re.IGNORECASE,
-)
+SYSTEM_LIBS = re.compile(r"(ld-linux-x86-64|libc|libm|libdl|librt|libpthread|libstdc\+\+|libgcc_s)\.so\.\d+")
 # Compiler runtimes that a system may lack: an asset gets the build machine's copy and these licence texts.
 RUNTIME_LIBS = re.compile(r"libgomp\.so(\.\d+)+")
 RUNTIME_LICENSE = "GPL-3.0-or-later WITH GCC-exception-3.1"
 RUNTIME_LICENSE_DIR = "scripts/licenses/libgomp"
-CUDA_LIBS = re.compile(r"(cublas|cublasLt|cudart)64_\d+\.dll|nvcuda\.dll|lib(cudart|cublas|cublasLt|cuda)\.so\.\d+", re.IGNORECASE)
+CUDA_LIBS = re.compile(r"lib(cudart|cublas|cublasLt|cuda)\.so\.\d+")
 
 
 def fail(msg: str) -> None:
@@ -76,37 +66,13 @@ def version() -> str:
 
 
 # ---------------------------------------------------------------- reading and fixing binaries
-def dumpbin() -> str:
-    found = shutil.which("dumpbin")
-    if not found:
-        vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
-        hits = run(vswhere, "-latest", "-products", "*", "-find", "VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe").splitlines()
-        found = hits[-1] if hits else fail("dumpbin not found; install the Visual Studio C++ tools")
-    return found
-
-
 def needed(binary: Path) -> list[str]:
     """Names of the libraries a binary links to, exactly as recorded in it."""
-    if WIN:
-        return re.findall(r"^\s+(\S+\.dll)\s*$", run(dumpbin(), "/nologo", "/dependents", binary), re.MULTILINE | re.IGNORECASE)
-    if MAC:
-        own_id = run("otool", "-D", binary).splitlines()[1:]
-        deps = re.findall(r"^\s+(.+) \(compatibility", run("otool", "-L", binary), re.MULTILINE)
-        return [d for d in deps if d not in own_id]
     return re.findall(r"\(NEEDED\).*\[(.+)\]", run("readelf", "-dW", binary))
 
 
 def rpaths(binary: Path) -> list[str]:
-    if WIN:
-        return []
-    if MAC:
-        return re.findall(r"^\s+path (.+) \(offset \d+\)", run("otool", "-l", binary), re.MULTILINE)
     return [p for m in re.findall(r"\((?:RUNPATH|RPATH)\).*\[(.*)\]", run("readelf", "-dW", binary)) for p in m.split(":")]
-
-
-def macos_target(binary: Path) -> tuple[int, int]:
-    m = re.search(r"\bminos (\d+)\.(\d+)", run("otool", "-l", binary))
-    return (int(m[1]), int(m[2])) if m else fail(f"{binary.name}: no LC_BUILD_VERSION")
 
 
 def glibc_needed(binary: Path) -> tuple[int, int]:
@@ -116,38 +82,22 @@ def glibc_needed(binary: Path) -> tuple[int, int]:
 
 
 def packaged_binaries(tree: Path) -> list[Path]:
-    pattern = r".+\.(dll|pyd)" if WIN else r".+\.(so|dylib)(\.\d+)*"
-    found = [p for p in sorted(tree.rglob("*")) if p.is_file() and not p.is_symlink() and re.fullmatch(pattern, p.name)]
+    found = [p for p in sorted(tree.rglob("*")) if p.is_file() and not p.is_symlink() and re.fullmatch(r".+\.so(\.\d+)*", p.name)]
     return found or fail(f"no binaries in {tree}")
 
 
 def platform_tag(tree: Path) -> str:
     """The wheel tag of the oldest system that can load every binary in `tree`."""
-    if WIN:
-        return "win_amd64"
-    if MAC:
-        return "macosx_{}_{}_arm64".format(*max(map(macos_target, packaged_binaries(tree))))
-    return "manylinux_{}_{}_{}".format(*max(map(glibc_needed, packaged_binaries(tree))), platform.machine())
+    return "manylinux_{}_{}_x86_64".format(*max(map(glibc_needed, packaged_binaries(tree))))
 
 
 def copy_binary(src: Path, dst: Path, *paths: str) -> None:
     """Copy a binary and make it relocatable: drop symbols and look for libraries only in `paths`."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
-    if WIN:
-        return
     dst.chmod(0o755)
-    if MAC:
-        run("strip", "-x", dst, stderr=subprocess.STDOUT)  # warns that it drops the old signature
-        # Two steps: install_name_tool refuses to delete and add the same path in one call.
-        for flag, values in (("-delete_rpath", dict.fromkeys(rpaths(dst))), ("-add_rpath", paths)):
-            edits = [arg for path in values for arg in (flag, path)]
-            if edits:
-                run("install_name_tool", *edits, dst, stderr=subprocess.STDOUT)
-        run("codesign", "--force", "--sign", "-", dst)  # edits above invalidate the ad-hoc signature arm64 requires
-    else:
-        run("strip", "--strip-unneeded", dst)
-        run("patchelf", "--set-rpath", ":".join(paths), dst)
+    run("strip", "--strip-unneeded", dst)
+    run("patchelf", "--set-rpath", ":".join(paths), dst)
 
 
 def loaded_from(binary: Path, name: str) -> Path:
@@ -162,8 +112,7 @@ def collect(roots: list[Path], lib_dir: Path, cuda: bool) -> dict[str, Path]:
     queue = list(roots)
     while queue:
         binary = queue.pop()
-        for dep in needed(binary):
-            name = dep.removeprefix("@rpath/")
+        for name in needed(binary):
             if name in found or name in {r.name for r in roots}:
                 continue
             if (lib_dir / name).is_file():
@@ -172,8 +121,8 @@ def collect(roots: list[Path], lib_dir: Path, cuda: bool) -> dict[str, Path]:
             elif RUNTIME_LIBS.fullmatch(name):
                 found[name] = loaded_from(binary, name)
                 queue.append(found[name])
-            elif not (SYSTEM_LIBS.fullmatch(dep) or (cuda and CUDA_LIBS.fullmatch(dep))):
-                fail(f"{binary} needs {dep}, which is neither in {lib_dir} nor an allowed system library")
+            elif not (SYSTEM_LIBS.fullmatch(name) or (cuda and CUDA_LIBS.fullmatch(name))):
+                fail(f"{binary} needs {name}, which is neither in {lib_dir} nor an allowed system library")
     return dict(sorted(found.items()))
 
 
@@ -192,7 +141,7 @@ def native_module(args) -> Path:
 
 
 def core_library(args) -> Path:
-    path = args.build_dir / ("memkernel.dll" if WIN else "libmemkernel.dylib" if MAC else "libmemkernel.so")
+    path = args.build_dir / "libmemkernel.so"
     return path if path.is_file() else fail(f"{path} not found; pass --build-dir")
 
 
@@ -216,13 +165,11 @@ def declare_licenses(metadata: Path, files: list[str]) -> None:
 
 def build_wheel(args) -> Path:
     native = native_module(args)
-    roots = [native] + ([core_library(args)] if WIN else [])
-    binaries = {root.name: root for root in roots} | collect(roots, args.llama_bin, cuda=False)
+    binaries = {native.name: native} | collect([native], args.llama_bin, cuda=False)
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         export_head(tmp / "src")
-        for name, path in binaries.items():  # setup.py stops when a library that _native needs is missing
-            shutil.copy2(path, tmp / "src" / "memkernel" / name)
+        shutil.copy2(native, tmp / "src" / "memkernel")
         run(sys.executable, "-m", "pip", "wheel", "--quiet", "--no-deps", "-w", tmp, tmp / "src")
         tree = tmp / "tree"
         with zipfile.ZipFile(next(tmp.glob("*.whl"))) as zf:
@@ -261,8 +208,6 @@ def build_sdk(args) -> Path:
         top = Path(td) / name
         export_head(top, *SDK_FILES)
         copy_binary(core, top / "lib" / core.name, SELF)
-        if WIN:
-            shutil.copy2(core.with_suffix(".lib"), top / "lib")
         copy_binary(native, top / "python" / native.name, SELF, f"{SELF}/../lib")
         libraries = collect([core, native], args.llama_bin, cuda=args.variant.startswith("cuda"))
         export_head(Path(td) / "repo", RUNTIME_LICENSE_DIR)
@@ -274,20 +219,14 @@ def build_sdk(args) -> Path:
                 if link.is_symlink() and link.resolve() == real:
                     (top / "lib" / link.name).symlink_to(os.readlink(link))
 
-        if WIN:
-            out = args.out / f"{name}.zip"
-            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-                for p in sorted(p for p in top.rglob("*") if p.is_file()):
-                    zf.write(p, p.relative_to(td).as_posix())
-        else:
-            def anonymous(ti: tarfile.TarInfo) -> tarfile.TarInfo:
-                ti.uid = ti.gid = 0
-                ti.uname = ti.gname = "root"
-                return ti
+        def anonymous(ti: tarfile.TarInfo) -> tarfile.TarInfo:
+            ti.uid = ti.gid = 0
+            ti.uname = ti.gname = "root"
+            return ti
 
-            out = args.out / f"{name}.tar.gz"
-            with tarfile.open(out, "w:gz") as tar:
-                tar.add(top, name, filter=anonymous)
+        out = args.out / f"{name}.tar.gz"
+        with tarfile.open(out, "w:gz") as tar:
+            tar.add(top, name, filter=anonymous)
     return out
 
 
@@ -311,31 +250,20 @@ def write_checksums(args) -> Path:
 # ---------------------------------------------------------------- checking finished assets
 def check_linkage(tree: Path, cuda: bool) -> None:
     """Every library a packaged binary needs is in the package or an allowed system library."""
-    binaries = packaged_binaries(tree)
-    for binary in binaries:
+    for binary in packaged_binaries(tree):
         paths = rpaths(binary)
         if any(not (p == SELF or p.startswith(SELF + "/")) for p in paths):
             fail(f"{binary.name}: build path left in rpath {paths}")
         dirs = [binary.parent / p.replace(SELF, ".") for p in paths] or [binary.parent, tree / "lib"]
         deps = needed(binary)
         for dep in deps:
-            bundled = any((d / dep.removeprefix("@rpath/")).is_file() for d in dirs)
-            if MAC:
-                bundled = bundled and dep.startswith("@rpath/")
+            bundled = any((d / dep).is_file() for d in dirs)
             if not (bundled or SYSTEM_LIBS.fullmatch(dep) or (cuda and CUDA_LIBS.fullmatch(dep))):
                 fail(f"{binary.name}: {dep} is not bundled and not an allowed system library")
         print(f"  {binary.relative_to(tree).as_posix()}: {', '.join(deps)}  rpath={paths}")
-        if MAC:
-            run("codesign", "--verify", "--strict", binary)
-        elif not WIN:
-            missing = [line.strip() for line in run("ldd", binary).splitlines() if "not found" in line]
-            if missing:
-                fail(f"{binary.name}: ldd: {missing}")
-    if MAC:
-        targets = {macos_target(b) for b in binaries}
-        print(f"  macOS deployment targets: {sorted(targets)}")
-        if len(targets) != 1:
-            fail("binaries have different deployment targets")
+        missing = [line.strip() for line in run("ldd", binary).splitlines() if "not found" in line]
+        if missing:
+            fail(f"{binary.name}: ldd: {missing}")
 
 
 def check_licenses(tree: Path) -> None:
@@ -350,7 +278,7 @@ def check_licenses(tree: Path) -> None:
 
 
 def clean_env(cuda: bool) -> dict[str, str]:
-    drop = {"PYTHONPATH", "PYTHONHOME", "MEMKERNEL_DLL_DIR", "LLAMA_CPP_BIN_DIR", "DYLD_LIBRARY_PATH"} | (set() if cuda else {"LD_LIBRARY_PATH"})
+    drop = {"PYTHONPATH", "PYTHONHOME"} | (set() if cuda else {"LD_LIBRARY_PATH"})
     return {k: v for k, v in os.environ.items() if k not in drop}
 
 
@@ -363,7 +291,7 @@ def check_wheel(wheel: Path, tmp: Path) -> None:
         fail(f"{wheel.name}: the binaries need the platform tag {tag}")
 
     run(sys.executable, "-m", "venv", tmp / "venv")
-    bin_dir = tmp / "venv" / ("Scripts" if WIN else "bin")
+    bin_dir = tmp / "venv" / "bin"
     kw = {"cwd": tmp, "env": clean_env(cuda=False)}
     run(bin_dir / "python", "-m", "pip", "install", "--quiet", "--disable-pip-version-check", wheel, **kw)
     print(run(bin_dir / "memkernel", "layout", "--kb", "128", **kw))
@@ -375,42 +303,21 @@ def check_wheel(wheel: Path, tmp: Path) -> None:
 
 
 def check_sdk(archive: Path, tmp: Path) -> None:
-    if archive.suffix == ".zip":
-        with zipfile.ZipFile(archive) as zf:
-            zf.extractall(tmp)
-    else:
-        with tarfile.open(archive) as tar:
-            tar.extractall(tmp, filter="data")
+    with tarfile.open(archive) as tar:
+        tar.extractall(tmp, filter="data")
     top = next(p for p in tmp.iterdir() if p.is_dir())
     cuda = "-cuda" in archive.name
     env = clean_env(cuda)
     check_linkage(top, cuda)
     check_licenses(top)
 
-    dll_dirs = [lib := top / "lib"]
-    if WIN and cuda:  # same lookup as memkernel/__init__.py
-        toolkits = [env["CUDA_PATH"]] if env.get("CUDA_PATH") else sorted(glob.glob(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*"), reverse=True)
-        dll_dirs += [Path(t) / d for t in toolkits for d in ("bin", "bin/x64")]
-
     # Compile the C ABI test the way a user of the archive would, against its header and library only.
-    src, exe = ROOT / "cpp" / "tests" / "test_capi.c", tmp / "test_capi.exe"
-    if WIN:
-        if not shutil.which("cl"):
-            fail("cl not found; run this from the x64 Native Tools Command Prompt")
-        run("cl", "/nologo", "/utf-8", "/std:c11", "/D_CRT_SECURE_NO_WARNINGS", f"/I{top / 'include'}", src, f"/Fe{exe}",
-            "/link", lib / "memkernel.lib", "ws2_32.lib", cwd=tmp)
-        env["PATH"] = os.pathsep.join([*map(str, dll_dirs), env["PATH"]])
-    else:
-        run("cc", "-std=c11", f"-I{top / 'include'}", src, f"-L{lib}", "-lmemkernel", "-lpthread", "-lm", f"-Wl,-rpath,{lib}", "-o", exe)
+    src, exe, lib = ROOT / "cpp" / "tests" / "test_capi.c", tmp / "test_capi", top / "lib"
+    run("cc", "-std=c11", f"-I{top / 'include'}", src, f"-L{lib}", "-lmemkernel", "-lpthread", "-lm", f"-Wl,-rpath,{lib}", "-o", exe)
     print(" ", run(exe, cwd=tmp, env=env).strip())
 
-    code = (
-        "import os, sys\n"
-        "keep = [os.add_dll_directory(d) for d in sys.argv[2:] if os.name == 'nt' and os.path.isdir(d)]\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "import _native; print(_native.__file__)\n"
-    )
-    print("  imported", run(sys.executable, "-c", code, top / "python", *dll_dirs, cwd=tmp, env=env).strip())
+    code = "import sys; sys.path.insert(0, sys.argv[1]); import _native; print(_native.__file__)"
+    print("  imported", run(sys.executable, "-c", code, top / "python", cwd=tmp, env=env).strip())
 
 
 def check(args) -> None:
@@ -464,12 +371,12 @@ def main() -> None:
         p.set_defaults(fn=fn)
         p.add_argument("--out", type=Path, default=ROOT / "dist", help="asset directory (default: dist/)")
         if name in ("wheel", "sdk"):
-            p.add_argument("--build-dir", type=Path, default=ROOT / "build" / PLATFORM.split("-")[0], help="CMake build directory of cpp/")
+            p.add_argument("--build-dir", type=Path, default=ROOT / "build" / "linux", help="CMake build directory of cpp/")
             p.add_argument("--llama-bin", type=Path, help="directory with the llama.cpp shared libraries",
-                           default=ROOT.parent / "llama.cpp" / ("build-memkernel-win" if WIN else "build-memkernel") / "bin")
+                           default=ROOT.parent / "llama.cpp" / "build-memkernel" / "bin")
             p.add_argument("--native", type=Path, help="compiled _native module (default: the one in memkernel/)")
         if name == "sdk":
-            p.add_argument("--variant", required=True, help="cpu, metal or cuda13-sm86_120-py312")
+            p.add_argument("--variant", required=True, help="cpu or cuda13-sm86_120-py312")
     p = sub.add_parser("check")
     p.set_defaults(fn=check)
     p.add_argument("files", nargs="+")

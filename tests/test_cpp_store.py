@@ -1,7 +1,6 @@
 """Native C++ core store tests: miniz .npz <-> NumPy round-trip, concurrent reads/writes, and pure-C11 ABI."""
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import threading
@@ -84,43 +83,10 @@ def test_cpp_store_multithreaded_concurrent_reads_and_writes():
 
 
 def test_c11_abi_binary():
-    if sys.platform == "win32":
-        candidates = [
-            ROOT / "build" / "win" / "test_capi.exe",
-            ROOT / "build" / "win" / "Release" / "test_capi.exe",
-        ]
-    elif sys.platform == "darwin":
-        candidates = [
-            ROOT / "build" / "macos" / "test_capi",
-        ]
-    else:
-        candidates = [
-            ROOT / "build" / "linux" / "test_capi",
-        ]
-    bin_path = next((p for p in candidates if p.exists()), None)
-    if bin_path is None:
-        pytest.skip(f"test_capi binary not built in {[str(c) for c in candidates]}")
-
-    env = os.environ.copy()
-    if sys.platform == "win32":
-        extra_dirs = [
-            bin_path.parent,
-            ROOT.parent / "llama.cpp" / "build-memkernel-win" / "bin",
-            ROOT.parent / "llama.cpp" / "build-memkernel-win" / "bin" / "Release",
-        ]
-        cuda_path = env.get("CUDA_PATH", "").strip()
-        if cuda_path:
-            extra_dirs.extend([Path(cuda_path) / "bin", Path(cuda_path) / "bin" / "x64"])
-        else:
-            cuda_base = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
-            if cuda_base.is_dir():
-                for v in sorted(cuda_base.iterdir(), reverse=True):
-                    extra_dirs.extend([v / "bin", v / "bin" / "x64"])
-        prefix = os.pathsep.join(str(d) for d in extra_dirs if d.is_dir())
-        if prefix:
-            env["PATH"] = prefix + os.pathsep + env.get("PATH", "")
-
-    res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False, env=env)
+    bin_path = ROOT / "build" / "linux" / "test_capi"
+    if not bin_path.exists():
+        pytest.skip(f"{bin_path} is not built")
+    res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "ALL C11 ABI & CONCURRENCY CHECKS PASSED" in res.stdout
 

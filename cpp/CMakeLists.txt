@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.18)
 project(memkernel_cpp LANGUAGES C CXX)
 
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "MemKernel builds on Linux only")
+endif()
+
 option(MK_BUILD_PYTHON "Build Python nanobind module" ON)
 
 set(CMAKE_C_STANDARD 11)
@@ -15,55 +19,35 @@ set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
-# Limits the exports of an ELF library to names matching `pattern`: C++ standard library templates
+# Limits the exports of a library to names matching `pattern`: C++ standard library templates
 # stay visible in spite of the settings above.
 function(mk_export_only target pattern)
-    if(UNIX AND NOT APPLE)
-        set(_map "${CMAKE_CURRENT_BINARY_DIR}/${target}.map")
-        file(WRITE "${_map}" "{ global: ${pattern}; local: *; };\n")
-        target_link_options(${target} PRIVATE "LINKER:--version-script=${_map}")
-        set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${_map}")
-    endif()
+    set(_map "${CMAKE_CURRENT_BINARY_DIR}/${target}.map")
+    file(WRITE "${_map}" "{ global: ${pattern}; local: *; };\n")
+    target_link_options(${target} PRIVATE "LINKER:--version-script=${_map}")
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${_map}")
 endfunction()
 
 get_filename_component(_DEFAULT_LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../llama.cpp" ABSOLUTE)
 set(LLAMA_CPP_DIR "${_DEFAULT_LLAMA_DIR}" CACHE PATH "Path to local llama.cpp fork")
-if(WIN32)
-    set(_DEFAULT_LLAMA_BUILD_DIR "${LLAMA_CPP_DIR}/build-memkernel-win")
-else()
-    set(_DEFAULT_LLAMA_BUILD_DIR "${LLAMA_CPP_DIR}/build-memkernel")
-endif()
-set(LLAMA_CPP_BUILD_DIR "${_DEFAULT_LLAMA_BUILD_DIR}" CACHE PATH "Path to built llama.cpp directory")
+set(LLAMA_CPP_BUILD_DIR "${LLAMA_CPP_DIR}/build-memkernel" CACHE PATH "Path to built llama.cpp directory")
 
 set(LLAMA_BIN_DIR "${LLAMA_CPP_BUILD_DIR}/bin")
 set(_LLAMA_LIB_HINTS
     "${LLAMA_BIN_DIR}"
-    "${LLAMA_BIN_DIR}/Release"
     "${LLAMA_CPP_BUILD_DIR}/src"
-    "${LLAMA_CPP_BUILD_DIR}/src/Release"
     "${LLAMA_CPP_BUILD_DIR}/ggml/src"
-    "${LLAMA_CPP_BUILD_DIR}/ggml/src/Release"
 )
 find_library(LLAMA_LIB llama PATHS ${_LLAMA_LIB_HINTS} NO_DEFAULT_PATH REQUIRED)
 find_library(GGML_LIB ggml PATHS ${_LLAMA_LIB_HINTS} NO_DEFAULT_PATH REQUIRED)
 find_library(GGML_BASE_LIB ggml-base PATHS ${_LLAMA_LIB_HINTS} NO_DEFAULT_PATH REQUIRED)
 
-# Platform-specific system libraries (zero third-party runtime DLLs on Windows)
-set(MK_SYS_LIBS "")
-if(WIN32)
-    list(APPEND MK_SYS_LIBS winhttp)
-else()
-    list(APPEND MK_SYS_LIBS pthread dl)
-endif()
+set(MK_SYS_LIBS pthread dl)
 
 # Run-time search path that means "the directory of this binary"
-if(APPLE)
-    set(MK_RPATH_SELF "@loader_path")
-else()
-    set(MK_RPATH_SELF "$ORIGIN")
-endif()
+set(MK_RPATH_SELF "$ORIGIN")
 
-# Core object library shared by both C11 `memkernel` DLL/SO and Python `_native` extension
+# Core object library shared by both the C11 library `memkernel` and the Python `_native` extension
 set(MK_CORE_SOURCES
     src/mk_llama.cpp
     src/mk_text.cpp
@@ -75,14 +59,6 @@ set(MK_CORE_SOURCES
     third_party/miniz/miniz.c
     "${LLAMA_CPP_DIR}/vendor/hash/sha256/sha256.c"
 )
-
-# On Windows, llama.dll does not export internal src/unicode.cpp helpers used by mk_text.cpp.
-if(WIN32)
-    list(APPEND MK_CORE_SOURCES
-        "${LLAMA_CPP_DIR}/src/unicode.cpp"
-        "${LLAMA_CPP_DIR}/src/unicode-data.cpp"
-    )
-endif()
 
 add_library(memkernel_core OBJECT ${MK_CORE_SOURCES})
 target_include_directories(memkernel_core PUBLIC
@@ -103,50 +79,18 @@ target_compile_definitions(memkernel_core PRIVATE
     MINIZ_NO_TIME
     MINIZ_NO_ZLIB_COMPATIBLE_NAMES
 )
-if(WIN32)
-    target_compile_definitions(memkernel_core PUBLIC
-        NOMINMAX
-        WIN32_LEAN_AND_MEAN
-        _CRT_SECURE_NO_WARNINGS
-    )
-endif()
-if(MSVC)
-    # Remove CMake's default global /W3 so third-party sources can use /w cleanly without D9025 warnings
-    string(REGEX REPLACE "/W[0-4]" "" CMAKE_C_FLAGS "${CMAKE_C_FLAGS}")
-    string(REGEX REPLACE "/W[0-4]" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
-    target_compile_options(memkernel_core PRIVATE /utf-8 /bigobj)
-    set_source_files_properties(
-        src/mk_llama.cpp
-        src/mk_text.cpp
-        src/mk_npz.cpp
-        src/mk_store.cpp
-        src/mk_llm.cpp
-        src/mk_ops.cpp
-        src/mk_session.cpp
-        PROPERTIES COMPILE_OPTIONS "/W3"
-    )
-    set_source_files_properties(
-        third_party/miniz/miniz.c
-        "${LLAMA_CPP_DIR}/vendor/hash/sha256/sha256.c"
-        "${LLAMA_CPP_DIR}/src/unicode.cpp"
-        "${LLAMA_CPP_DIR}/src/unicode-data.cpp"
-        PROPERTIES COMPILE_OPTIONS "/w"
-    )
-else()
-    target_compile_options(memkernel_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
-    set_source_files_properties(
-        third_party/miniz/miniz.c
-        "${LLAMA_CPP_DIR}/vendor/hash/sha256/sha256.c"
-        PROPERTIES COMPILE_OPTIONS "-w"
-    )
-endif()
+target_compile_options(memkernel_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
+set_source_files_properties(
+    third_party/miniz/miniz.c
+    "${LLAMA_CPP_DIR}/vendor/hash/sha256/sha256.c"
+    PROPERTIES COMPILE_OPTIONS "-w"
+)
 
-# Shared C11 ABI library (`memkernel.dll` on Windows, `libmemkernel.so` on Linux, `libmemkernel.dylib` on macOS)
+# Shared C11 ABI library (`libmemkernel.so`)
 add_library(memkernel SHARED
     src/mk_capi.cpp
     $<TARGET_OBJECTS:memkernel_core>
 )
-target_compile_definitions(memkernel PRIVATE MK_BUILDING_DLL)
 target_include_directories(memkernel PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/../include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -162,43 +106,21 @@ target_link_libraries(memkernel PUBLIC
     "${GGML_BASE_LIB}"
     ${MK_SYS_LIBS}
 )
-if(MSVC)
-    target_compile_options(memkernel PRIVATE /utf-8 /W3)
-    target_compile_definitions(memkernel PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-else()
-    target_compile_options(memkernel PRIVATE -Wall -Wextra -Wno-unused-parameter)
-    set_target_properties(memkernel PROPERTIES
-        BUILD_RPATH "${MK_RPATH_SELF};${LLAMA_BIN_DIR}"
-        INSTALL_RPATH "${MK_RPATH_SELF};${LLAMA_BIN_DIR}"
-    )
-endif()
+target_compile_options(memkernel PRIVATE -Wall -Wextra -Wno-unused-parameter)
 mk_export_only(memkernel "mk_*")
 set_target_properties(memkernel PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    BUILD_RPATH "${MK_RPATH_SELF};${LLAMA_BIN_DIR}"
+    INSTALL_RPATH "${MK_RPATH_SELF};${LLAMA_BIN_DIR}"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
 # Pure C11 ABI smoke & concurrency test (verifies include/memkernel.h contains zero C++ types)
 add_executable(test_capi tests/test_capi.c)
 set_target_properties(test_capi PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(test_capi PRIVATE memkernel)
-if(WIN32)
-    target_link_libraries(test_capi PRIVATE ws2_32)
-    target_compile_definitions(test_capi PRIVATE _CRT_SECURE_NO_WARNINGS)
-    if(MSVC)
-        target_compile_options(test_capi PRIVATE /utf-8 /W4 /WX)
-    else()
-        target_compile_options(test_capi PRIVATE -Wall -Wextra -Werror -Wpedantic)
-    endif()
-else()
-    target_link_libraries(test_capi PRIVATE pthread m)
-    target_compile_options(test_capi PRIVATE -Wall -Wextra -Werror -Wpedantic)
-    set_target_properties(test_capi PROPERTIES
-        BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR};${LLAMA_BIN_DIR}"
-    )
-endif()
+target_link_libraries(test_capi PRIVATE memkernel pthread m)
+target_compile_options(test_capi PRIVATE -Wall -Wextra -Werror -Wpedantic)
 set_target_properties(test_capi PROPERTIES
+    BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR};${LLAMA_BIN_DIR}"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
@@ -234,22 +156,12 @@ if(MK_BUILD_PYTHON)
         "${GGML_BASE_LIB}"
         ${MK_SYS_LIBS}
     )
-    if(MSVC)
-        target_compile_options(_native PRIVATE /utf-8 /bigobj /W3)
-        target_compile_definitions(_native PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-    else()
-        target_compile_options(_native PRIVATE -Wall -Wextra -Wno-unused-parameter)
-        set_target_properties(_native PROPERTIES
-            BUILD_RPATH "${MK_RPATH_SELF};${LLAMA_BIN_DIR};${CMAKE_CURRENT_BINARY_DIR}"
-            INSTALL_RPATH "${MK_RPATH_SELF};${LLAMA_BIN_DIR}"
-        )
-    endif()
+    target_compile_options(_native PRIVATE -Wall -Wextra -Wno-unused-parameter)
     mk_export_only(_native "PyInit__native")
     set(_PY_OUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../memkernel")
     set_target_properties(_native PROPERTIES
+        BUILD_RPATH "${MK_RPATH_SELF};${LLAMA_BIN_DIR};${CMAKE_CURRENT_BINARY_DIR}"
+        INSTALL_RPATH "${MK_RPATH_SELF};${LLAMA_BIN_DIR}"
         LIBRARY_OUTPUT_DIRECTORY "${_PY_OUT_DIR}"
-        LIBRARY_OUTPUT_DIRECTORY_RELEASE "${_PY_OUT_DIR}"
-        RUNTIME_OUTPUT_DIRECTORY "${_PY_OUT_DIR}"
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${_PY_OUT_DIR}"
     )
 endif()

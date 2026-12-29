@@ -1,4 +1,4 @@
-"""Native C++ HTTP/SSE LLM client (WinHTTP on Windows, libcurl on Linux), cache key compat, Go billing guard, audit JSONL, & async queue."""
+"""Native C++ HTTP/SSE LLM client (libcurl), cache key compat, Go billing guard, audit JSONL, & async queue."""
 from __future__ import annotations
 
 import hashlib

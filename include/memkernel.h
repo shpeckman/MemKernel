@@ -14,15 +14,7 @@ extern "C" {
 #define MK_VERSION_PATCH 0
 #define MK_VERSION_STRING "1.4.0"
 
-#if defined(_WIN32)
-#  if defined(MK_BUILDING_DLL)
-#    define MK_API __declspec(dllexport)
-#  elif defined(MK_STATIC)
-#    define MK_API
-#  else
-#    define MK_API __declspec(dllimport)
-#  endif
-#elif defined(__GNUC__) && __GNUC__ >= 4
+#if defined(__GNUC__) && __GNUC__ >= 4
 #  define MK_API __attribute__((visibility("default")))
 #else
 #  define MK_API

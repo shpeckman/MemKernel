@@ -39,13 +39,9 @@ export function identityProof(token: string, port: number, nonce: string): strin
  * Data directory of the service, which holds the token file.
  * Same rule as `default_data_dir()` in memkernel/serve.py.
  */
-export function defaultDataDir(env: NodeJS.ProcessEnv = process.env, platform: string = process.platform): string {
+export function defaultDataDir(env: NodeJS.ProcessEnv = process.env): string {
   const override = env['MEMKERNEL_DATA_DIR']?.trim()
-  if (override) return override.replace(/^~(?=$|[\\/])/, homedir())
-  if (platform === 'win32') {
-    return join(env['LOCALAPPDATA'] || join(homedir(), 'AppData', 'Local'), 'memkernel', 'serve')
-  }
-  if (platform === 'darwin') return join(homedir(), 'Library', 'Application Support', 'memkernel', 'serve')
+  if (override) return override.replace(/^~(?=$|\/)/, homedir())
   return join(env['XDG_DATA_HOME'] || join(homedir(), '.local', 'share'), 'memkernel', 'serve')
 }
 

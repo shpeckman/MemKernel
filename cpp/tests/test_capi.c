@@ -1,45 +1,20 @@
 /* Strict C11 pure-C test for include/memkernel.h (proves zero C++ types in ABI,
  * host-provided model callbacks, .npz round-trip, U>T>A lock, and concurrent reads/writes). */
-#if !defined(_WIN32) && !defined(__APPLE__)
-#  define _POSIX_C_SOURCE 200809L /* strict C11 hides nanosleep and the sockets; macOS never does */
-#endif
+#define _POSIX_C_SOURCE 200809L /* strict C11 hides nanosleep and the sockets */
 
 #include "memkernel.h"
 
+#include <arpa/inet.h>
 #include <math.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
-
-#ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-#  include <windows.h>
-#  define MK_CLOSE_SOCK closesocket
-#  define MK_SHUTDOWN_BOTH SD_BOTH
-typedef SOCKET mk_sock_t;
-typedef int mk_socklen_t;
-typedef volatile LONG test_flag_t;
-#else
-#  include <pthread.h>
-#  include <stdatomic.h>
-#  include <sys/socket.h>
-#  include <netinet/in.h>
-#  include <arpa/inet.h>
-#  include <unistd.h>
-#  define MK_CLOSE_SOCK close
-#  define MK_SHUTDOWN_BOTH SHUT_RDWR
-#  ifndef INVALID_SOCKET
-#    define INVALID_SOCKET (-1)
-#  endif
-typedef int mk_sock_t;
-typedef socklen_t mk_socklen_t;
-typedef atomic_int test_flag_t;
-#endif
+#include <unistd.h>
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -48,36 +23,11 @@ typedef atomic_int test_flag_t;
     } \
 } while (0)
 
-/* Sets a flag that another thread reads. */
-static void flag_set(test_flag_t * flag, int value) {
-#ifdef _WIN32
-    InterlockedExchange(flag, value);
-#else
-    atomic_store(flag, value);
-#endif
-}
-
-/* Returns the value of a flag that another thread sets. */
-static int flag_get(test_flag_t * flag) {
-#ifdef _WIN32
-    return (int)InterlockedCompareExchange(flag, 0, 0);
-#else
-    return atomic_load(flag);
-#endif
-}
-
 /* Writes a path in the temporary folder that no other running test_capi uses. */
 static void temp_path(char * out, size_t cap, const char * name) {
-#ifdef _WIN32
-    char dir[MAX_PATH];
-    DWORD len = GetTempPathA((DWORD)sizeof(dir), dir);
-    CHECK(len > 0 && len < (DWORD)sizeof(dir));
-    int n = snprintf(out, cap, "%stest_capi_%lu_%s", dir, (unsigned long)GetCurrentProcessId(), name);
-#else
     const char * dir = getenv("TMPDIR");
     if (dir == NULL || dir[0] == '\0') dir = "/tmp";
     int n = snprintf(out, cap, "%s/test_capi_%ld_%s", dir, (long)getpid(), name);
-#endif
     CHECK(n > 0 && (size_t)n < cap);
 }
 
@@ -139,11 +89,7 @@ typedef struct reader_arg {
     int iters;
 } reader_arg_t;
 
-#ifdef _WIN32
-static DWORD WINAPI reader_thread(LPVOID p) {
-#else
 static void * reader_thread(void * p) {
-#endif
     reader_arg_t * arg = (reader_arg_t *)p;
     mk_read_options_t ro = mk_read_options_default();
     ro.record_hits = false;
@@ -155,25 +101,17 @@ static void * reader_thread(void * p) {
         CHECK(res.recalled_block != NULL);
         mk_read_result_free(&res);
     }
-#ifdef _WIN32
-    return 0;
-#else
     return NULL;
-#endif
 }
 
 /* Minimal local OpenAI-compatible mock HTTP server for session flush tests */
 typedef struct mock_http_server {
-    mk_sock_t listen_fd;
+    int listen_fd;
     int port;
     int req_count;
-    test_flag_t hold; /* stall responses while non-zero (slow LLM) */
-    test_flag_t fail; /* drop connections while non-zero (LLM outage) */
-#ifdef _WIN32
-    HANDLE thread;
-#else
+    atomic_int hold; /* stall responses while non-zero (slow LLM) */
+    atomic_int fail; /* drop connections while non-zero (LLM outage) */
     pthread_t thread;
-#endif
 } mock_http_server_t;
 
 static const char * mock_openai_body(int req_index) {
@@ -191,7 +129,7 @@ static const char * mock_openai_body(int req_index) {
     return body;
 }
 
-static void mock_handle_client(mk_sock_t c, int req_index) {
+static void mock_handle_client(int c, int req_index) {
     char buf[8192];
     size_t total = 0;
     size_t header_end = 0;
@@ -225,51 +163,35 @@ static void mock_handle_client(mk_sock_t c, int req_index) {
             left -= (size_t)n;
         }
     }
-    MK_CLOSE_SOCK(c);
+    close(c);
 }
 
-#ifdef _WIN32
-static DWORD WINAPI mock_http_loop(LPVOID p) {
-#else
 static void * mock_http_loop(void * p) {
-#endif
     mock_http_server_t * srv = (mock_http_server_t *)p;
     for (;;) {
-        mk_sock_t c = accept(srv->listen_fd, NULL, NULL);
-        if (c == INVALID_SOCKET) break;
-        while (flag_get(&srv->hold)) {
-#ifdef _WIN32
-            Sleep(2);
-#else
+        int c = accept(srv->listen_fd, NULL, NULL);
+        if (c < 0) break;
+        while (atomic_load(&srv->hold)) {
             struct timespec ts = {0, 2000000};
             nanosleep(&ts, NULL);
-#endif
         }
-        if (flag_get(&srv->fail)) {
-            MK_CLOSE_SOCK(c);
+        if (atomic_load(&srv->fail)) {
+            close(c);
             continue;
         }
         mock_handle_client(c, srv->req_count);
         srv->req_count += 1;
     }
-#ifdef _WIN32
-    return 0;
-#else
     return NULL;
-#endif
 }
 
 static int mock_http_start(mock_http_server_t * srv) {
     memset(srv, 0, sizeof(*srv));
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return -1;
-#endif
     srv->listen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (srv->listen_fd == INVALID_SOCKET) return -1;
+    if (srv->listen_fd < 0) return -1;
     int yes = 1;
     if (setsockopt(srv->listen_fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof(yes)) != 0) {
-        MK_CLOSE_SOCK(srv->listen_fd);
+        close(srv->listen_fd);
         return -1;
     }
     struct sockaddr_in addr;
@@ -277,47 +199,31 @@ static int mock_http_start(mock_http_server_t * srv) {
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
-    if (bind(srv->listen_fd, (const struct sockaddr *)&addr, (mk_socklen_t)sizeof(addr)) != 0) {
-        MK_CLOSE_SOCK(srv->listen_fd);
+    if (bind(srv->listen_fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+        close(srv->listen_fd);
         return -1;
     }
     if (listen(srv->listen_fd, 4) != 0) {
-        MK_CLOSE_SOCK(srv->listen_fd);
+        close(srv->listen_fd);
         return -1;
     }
-    mk_socklen_t alen = (mk_socklen_t)sizeof(addr);
+    socklen_t alen = (socklen_t)sizeof(addr);
     if (getsockname(srv->listen_fd, (struct sockaddr *)&addr, &alen) != 0) {
-        MK_CLOSE_SOCK(srv->listen_fd);
+        close(srv->listen_fd);
         return -1;
     }
     srv->port = (int)ntohs(addr.sin_port);
-#ifdef _WIN32
-    srv->thread = CreateThread(NULL, 0, mock_http_loop, srv, 0, NULL);
-    if (srv->thread == NULL) {
-        MK_CLOSE_SOCK(srv->listen_fd);
-        return -1;
-    }
-#else
     if (pthread_create(&srv->thread, NULL, mock_http_loop, srv) != 0) {
-        MK_CLOSE_SOCK(srv->listen_fd);
+        close(srv->listen_fd);
         return -1;
     }
-#endif
     return 0;
 }
 
 static void mock_http_stop(mock_http_server_t * srv) {
-    shutdown(srv->listen_fd, MK_SHUTDOWN_BOTH);
-    MK_CLOSE_SOCK(srv->listen_fd);
-#ifdef _WIN32
-    if (srv->thread != NULL) {
-        WaitForSingleObject(srv->thread, INFINITE);
-        CloseHandle(srv->thread);
-    }
-    WSACleanup();
-#else
+    shutdown(srv->listen_fd, SHUT_RDWR);
+    close(srv->listen_fd);
     pthread_join(srv->thread, NULL);
-#endif
 }
 
 /* Returns the whole number stored under `key` in the JSON of mk_store_usage_json. */
@@ -587,30 +493,17 @@ int main(void) {
 
     /* Concurrent reads while writer adds items */
     reader_arg_t rarg = { st, 40 };
-#ifdef _WIN32
-    HANDLE t1 = CreateThread(NULL, 0, reader_thread, &rarg, 0, NULL);
-    HANDLE t2 = CreateThread(NULL, 0, reader_thread, &rarg, 0, NULL);
-    CHECK(t1 != NULL && t2 != NULL);
-#else
     pthread_t t1, t2;
     CHECK(pthread_create(&t1, NULL, reader_thread, &rarg) == 0);
     CHECK(pthread_create(&t2, NULL, reader_thread, &rarg) == 0);
-#endif
     for (int i = 0; i < 20; ++i) {
         char buf[128];
         snprintf(buf, sizeof(buf), "Concurrent event note #%d for svc-auth.", i);
         wo.tier = MK_TIER_EVENT;
         CHECK(mk_store_write_item(st, buf, &wo, &dummy) == MK_OK);
     }
-#ifdef _WIN32
-    CHECK(WaitForSingleObject(t1, INFINITE) == WAIT_OBJECT_0);
-    CHECK(WaitForSingleObject(t2, INFINITE) == WAIT_OBJECT_0);
-    CloseHandle(t1);
-    CloseHandle(t2);
-#else
     pthread_join(t1, NULL);
     pthread_join(t2, NULL);
-#endif
     CHECK(mk_store_verify_invariants(st) == MK_OK);
 
     mk_store_destroy(st);
@@ -881,7 +774,7 @@ int main(void) {
         rscfg.window_k = 1;
         rsess = NULL;
         CHECK(mk_session_create(&cfg, &prov, &rlcfg, &rocfg, &rscfg, &rsess) == MK_OK);
-        flag_set(&rsrv.hold, 1);
+        atomic_store(&rsrv.hold, 1);
         for (int i = 0; i < 40; ++i) {
             char utext[64];
             snprintf(utext, sizeof(utext), "backlog turn %d", i);
@@ -892,7 +785,7 @@ int main(void) {
         CHECK(strcmp(rturns[0].user, "backlog turn 0") == 0);
         CHECK(strcmp(rturns[39].user, "backlog turn 39") == 0);
         mk_recent_turns_free(rturns, rn);
-        flag_set(&rsrv.hold, 0);
+        atomic_store(&rsrv.hold, 0);
         CHECK(mk_session_drain(rsess) == MK_OK);
         CHECK(mk_session_get_recent_turns(rsess, &rturns, &rn) == MK_OK);
         CHECK(rn == 1);
@@ -900,7 +793,7 @@ int main(void) {
         mk_recent_turns_free(rturns, rn);
 
         /* Turns whose commit failed stay visible, but only up to the soft cap. */
-        flag_set(&rsrv.fail, 1);
+        atomic_store(&rsrv.fail, 1);
         for (int i = 0; i < 40; ++i) {
             CHECK(mk_session_ingest_turn(rsess, "outage turn", "ok", NULL, 1, false) == MK_OK);
         }
@@ -909,7 +802,7 @@ int main(void) {
         CHECK(mk_session_get_recent_turns(rsess, &rturns, &rn) == MK_OK);
         CHECK(rn == 16);
         mk_recent_turns_free(rturns, rn);
-        flag_set(&rsrv.fail, 0);
+        atomic_store(&rsrv.fail, 0);
 
         mk_session_destroy(rsess);
         mock_http_stop(&rsrv);

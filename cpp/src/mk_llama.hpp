@@ -74,7 +74,7 @@ private:
 bool set_gpu_priority(int32_t priority_level);
 int32_t get_gpu_priority();
 
-// Pin a POSIX thread (Linux pthread_t) to a set of CPU core indices (no-op if empty or unsupported).
+// Pin a thread (pthread_t) to a set of CPU core indices (no-op if empty).
 bool apply_thread_cpu_affinity(std::uintptr_t native_thread_handle, const std::vector<int32_t> & cpus);
 
 // L2 normalize in-place (returns L2 norm before normalization).
@@ -162,16 +162,13 @@ private:
     void clear_threadpool_locked();
     void sync_stream_priority_locked();
     std::vector<int32_t> tokenize_for_embed(const std::string & text) const;
-    void ensure_query_prefix_locked();
 
     LlamaBackendConfig cfg_;
     llama_model * model_ = nullptr;
     bool own_model_ = false;
-    bool q_prefix_warm_ = false;
     llama_context * ctx_ = nullptr;
     llama_batch_ext * batch_ = nullptr;
     ggml_threadpool * threadpool_ = nullptr;
-    std::vector<int32_t> q_prefix_ids_;
     int32_t full_dim_ = kEmbedFullDim;
     int32_t eos_id_ = 151643;
     int32_t applied_priority_level_ = 0;
