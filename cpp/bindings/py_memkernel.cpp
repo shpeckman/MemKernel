@@ -830,6 +830,7 @@ NB_MODULE(_native, m) {
     nb::class_<mk::MicroBatchResult>(m, "MicroBatchResult")
         .def_ro("per_turn_ids", &mk::MicroBatchResult::per_turn_ids)
         .def_ro("n_ops", &mk::MicroBatchResult::n_ops)
+        .def_ro("ops_rejected", &mk::MicroBatchResult::ops_rejected)
         .def_ro("fabricated_rejected", &mk::MicroBatchResult::fabricated_rejected)
         .def_ro("lock_blocked", &mk::MicroBatchResult::lock_blocked)
         .def_ro("audit_triggered", &mk::MicroBatchResult::audit_triggered)

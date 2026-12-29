@@ -2,6 +2,7 @@
 #include "mk_text.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <set>
@@ -77,6 +78,16 @@ CRITICAL RULE: Do NOT merge or delete distinct non-contradicted attributes or di
 const char * const kStyleSys = R"MK(Summarize the user's enduring communication style, coding preferences, and active ongoing focus in ONE concise sentence (under 40 words).
 Rules: stay domain-neutral; do NOT include volatile concrete values such as ports, passwords, versions, or specific dates. If nothing notable, return an empty string.)MK";
 
+namespace {
+
+// Names of the operations each prompt may answer with. The JSON schemas list the same names, but a server in json_object
+// mode does not enforce them.
+constexpr std::array<const char *, 4> kBatchOps = {"ADD", "SUPERSEDE", "MERGE", "NOOP"};
+constexpr std::array<const char *, 1> kAuditOps = {"ADD"};
+constexpr std::array<const char *, 3> kSleepOps = {"SUPERSEDE", "MERGE", "DROP"};
+
+}  // namespace
+
 const json & micro_batch_schema() {
     static const json s = {
         {"type", "object"},
@@ -90,7 +101,7 @@ const json & micro_batch_schema() {
                     {"additionalProperties", false},
                     {"required", {"op", "target_ids", "src", "owner", "tier", "entities", "fact", "turn_indices"}},
                     {"properties", {
-                        {"op", {{"type", "string"}, {"enum", {"ADD", "SUPERSEDE", "MERGE", "NOOP"}}}},
+                        {"op", {{"type", "string"}, {"enum", kBatchOps}}},
                         {"target_ids", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
                         {"src", {{"type", "string"}, {"enum", {"U", "A"}}}},
                         {"owner", {{"type", "string"}, {"enum", {"user", "assistant", "other", "tool"}}}},
@@ -168,7 +179,7 @@ const json & sleep_schema() {
                     {"additionalProperties", false},
                     {"required", {"op", "target_ids", "owner", "tier", "entities", "fact"}},
                     {"properties", {
-                        {"op", {{"type", "string"}, {"enum", {"SUPERSEDE", "MERGE", "DROP"}}}},
+                        {"op", {{"type", "string"}, {"enum", kSleepOps}}},
                         {"target_ids", {{"type", "array"}, {"items", {{"type", "integer"}}}, {"minItems", 1}}},
                         {"owner", {{"type", "string"}, {"enum", {"user", "assistant", "other", "tool"}}}},
                         {"tier", {{"type", "string"}, {"enum", {"core", "durable", "event", "buffer"}}}},
@@ -200,6 +211,15 @@ std::string trim_ascii_ws(const std::string & s) {
 std::string upper_ascii(std::string s) {
     for (char & c : s) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
     return s;
+}
+
+// Returns the name of the operation in upper case, or "" when it is missing or not one of `known`.
+template <size_t N>
+std::string parse_op(const json & op_d, const std::array<const char *, N> & known) {
+    const auto it = op_d.find("op");
+    if (it == op_d.end() || !it->is_string()) return "";
+    std::string op = upper_ascii(trim_ascii_ws(it->get<std::string>()));
+    return std::find(known.begin(), known.end(), op) != known.end() ? op : "";
 }
 
 ItemSrc parse_src(const json & v) {
@@ -1116,8 +1136,12 @@ MicroBatchResult MicroBatchUpdater::process(
     std::vector<NewFact> new_facts;
     for (const auto & op_d : (*obj)["ops"]) {
         if (!op_d.is_object()) continue;
-        std::string op = upper_ascii(op_d.contains("op") ? json_to_string_loose(op_d["op"]) : "NOOP");
+        std::string op = parse_op(op_d, kBatchOps);
         if (op == "NOOP") continue;
+        if (op.empty()) {
+            res.ops_rejected += 1;
+            continue;
+        }
         std::string fact = clean_text(op_d.contains("fact") ? json_to_string_loose(op_d["fact"]) : "");
         if (fact.empty()) continue;
 
@@ -1372,8 +1396,7 @@ MicroBatchResult MicroBatchUpdater::process(
                 if (aobj.has_value() && aobj->contains("ops") && (*aobj)["ops"].is_array()) {
                     for (const auto & op_d : (*aobj)["ops"]) {
                         if (!op_d.is_object()) continue;
-                        std::string op = upper_ascii(op_d.contains("op") ? json_to_string_loose(op_d["op"]) : "NOOP");
-                        if (op != "ADD") continue;
+                        if (parse_op(op_d, kAuditOps).empty()) continue;
                         std::string fact = clean_text(op_d.contains("fact") ? json_to_string_loose(op_d["fact"]) : "");
                         if (fact.empty()) continue;
                         ItemSrc src = op_d.contains("src") ? parse_src(op_d["src"]) : ItemSrc::U;
@@ -1430,6 +1453,36 @@ MicroBatchResult MicroBatchUpdater::process(
 }
 
 // ================================================================ NightlyConsolidator
+namespace {
+
+// Does the model work for the new text of a sleep operation. Returns nothing when the operation stores no text of its own
+// or when no store could hold it.
+std::optional<StagedItem> stage_sleep_text(Store & store, const json & op_d, const std::string & ent_name, bool conflict_check) {
+    if (!op_d.is_object()) return std::nullopt;
+    const std::string op = parse_op(op_d, kSleepOps);
+    if (op.empty() || op == "DROP" || (op == "SUPERSEDE" && conflict_check)) return std::nullopt;
+    const std::string fact = clean_text(op_d.contains("fact") ? json_to_string_loose(op_d["fact"]) : "");
+    if (fact.empty()) return std::nullopt;
+
+    const ItemOwner owner = op_d.contains("owner") ? parse_owner(op_d["owner"]) : ItemOwner::USER;
+    const ItemTier tier = op_d.contains("tier") ? parse_tier(op_d["tier"]) : ItemTier::DURABLE;
+    std::vector<std::string> ents;
+    if (op_d.contains("entities") && op_d["entities"].is_array()) {
+        for (const auto & e : op_d["entities"]) {
+            std::string ce = clean_text(json_to_string_loose(e));
+            if (!ce.empty()) ents.push_back(std::move(ce));
+        }
+    }
+    if (ents.empty()) ents.push_back(ent_name);
+    try {
+        return store.stage_item(fact, ItemKind::FACT, ItemSrc::U, owner, tier, ents);
+    } catch (const WriteRejectedError &) {
+        return std::nullopt;
+    }
+}
+
+}  // namespace
+
 NightlyConsolidator::NightlyConsolidator(std::shared_ptr<LLMClient> llm, const OpsConfig & cfg)
     : llm_(std::move(llm)), cfg_(cfg) {}
 
@@ -1501,6 +1554,16 @@ SleepResult NightlyConsolidator::sleep(
             }
             if ((*obj)["ops"].empty()) continue;
 
+            // The transaction locks out every reader, so the models see the new texts before it starts.
+            const json & ops = (*obj)["ops"];
+            std::vector<std::optional<StagedItem>> new_texts;
+            try {
+                for (const auto & op_d : ops) new_texts.push_back(stage_sleep_text(store, op_d, ent_name, cfg_.conflict_check_enabled));
+            } catch (...) {
+                unreviewed.insert(cid);
+                continue;
+            }
+
             const uint64_t staged_b = std::min<uint64_t>(store.layout().tx_bytes, static_cast<uint64_t>(total_src_bytes));
             std::unordered_set<uint16_t> alive_set(alive.begin(), alive.end());
             try {
@@ -1508,9 +1571,14 @@ SleepResult NightlyConsolidator::sleep(
                 std::unordered_set<uint16_t> consumed;
                 const auto & raw_items = store.raw_items();
 
-                for (const auto & op_d : (*obj)["ops"]) {
+                for (size_t oi = 0; oi < ops.size(); ++oi) {
+                    const json & op_d = ops[oi];
                     if (!op_d.is_object()) continue;
-                    std::string op = upper_ascii(op_d.contains("op") ? json_to_string_loose(op_d["op"]) : "");
+                    const std::string op = parse_op(op_d, kSleepOps);
+                    if (op.empty()) {
+                        res.ops_rejected += 1;
+                        continue;
+                    }
                     std::vector<uint16_t> tids;
                     if (op_d.contains("target_ids") && op_d["target_ids"].is_array()) {
                         for (const auto & v : op_d["target_ids"]) {
@@ -1583,11 +1651,12 @@ SleepResult NightlyConsolidator::sleep(
                         }
                     }
 
-                    std::string fact = clean_text(op_d.contains("fact") ? json_to_string_loose(op_d["fact"]) : "");
-                    if (fact.empty()) {
+                    if (!new_texts[oi]) {
                         res.ops_rejected += 1;
                         continue;
                     }
+                    StagedItem & item = *new_texts[oi];
+                    const std::string fact = clean_text(json_to_string_loose(op_d["fact"]));
 
                     // Chronological freshness guard: block temporal-reversal SUPERSEDE
                     if (op == "SUPERSEDE" && tids.size() >= 2) {
@@ -1667,20 +1736,9 @@ SleepResult NightlyConsolidator::sleep(
                             continue;
                         }
                     }
-                    ItemOwner owner = op_d.contains("owner") ? parse_owner(op_d["owner"]) : ItemOwner::USER;
-                    ItemTier tier = op_d.contains("tier") ? parse_tier(op_d["tier"]) : ItemTier::DURABLE;
-                    std::vector<std::string> ents;
-                    if (op_d.contains("entities") && op_d["entities"].is_array()) {
-                        for (const auto & e : op_d["entities"]) {
-                            std::string ce = clean_text(json_to_string_loose(e));
-                            if (!ce.empty()) ents.push_back(std::move(ce));
-                        }
-                    }
-                    if (ents.empty()) ents.push_back(ent_name);
+                    item.rec.meta = pack_meta(eff_src, meta_owner(item.rec.meta), meta_tier(item.rec.meta));
 
-                    uint16_t nid = store.supersede_items(
-                        tids, fact, eff_src, owner, tier, ents, ItemKind::FACT, (op == "MERGE")
-                    );
+                    const uint16_t nid = store.supersede_items(tids, std::move(item), op == "MERGE");
                     for (uint16_t tid : tids) consumed.insert(tid);
                     if (nid != kNone16) {
                         consumed.insert(nid);

@@ -4,7 +4,7 @@ MemKernel provides a stable, pure-C11 ABI ([`include/memkernel.h`](../include/me
 
 - **Zero C++ types** in the public header (verified with MSVC `/std:c11 /W4 /WX` and GCC `-std=c11 -Wall -Wextra -Werror -Wpedantic`).
 - **Opaque handles** (`mk_store_t *`, `mk_session_t *`), structured status codes (`mk_status_t`), thread-local error messages (`mk_last_error()`), and full exception shielding (no C++ exceptions cross the ABI).
-- **Thread-safe concurrent reads & writes**: multiple readers execute concurrently via `std::shared_mutex` (locks are released during embedding/reranking), while `mk_session_ingest_turn()` executes extraction, partial-omission residual audit, and sleep consolidation on a dedicated background FIFO thread without ever blocking reads.
+- **Thread-safe concurrent reads & writes**: multiple readers execute concurrently via `std::shared_mutex` (locks are released during embedding/reranking), while `mk_session_ingest_turn()` executes extraction, partial-omission residual audit, and sleep consolidation on a dedicated background FIFO thread. Sleep embeds its new texts before it takes the store lock, so reads normally wait only while finished changes are applied.
 - **Host-provided models & shared CUDA context**: inject custom host callbacks (`tokenize`/`detokenize`/`embed`/`rerank`), borrow host-loaded `llama_model *` pointers, or let MemKernel load GGUF models directly via `llama.cpp`.
 - **Real-time voice controls**: speculative `prefetch()`, cache-aware `recall()`, cooperative `pause()`/`resume()` yielding GPU every `<= 8` rerank candidates, CUDA stream priority (`MK_GPU_PRIO_LOW`/`NORMAL`/`HIGH`), and Windows/Linux CPU thread affinity (`SetThreadAffinityMask` / `pthread_setaffinity_np`).
 
